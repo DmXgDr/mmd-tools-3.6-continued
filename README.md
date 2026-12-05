@@ -484,7 +484,7 @@ PMX 文件中的字符串长度或记录数量为负数、数据提前结束等�
 
 ## 作者与来源
 
-- **原作者及上游贡献者：** sugiany / UuuNyaa / MMD Tools 项目贡献者。
+- **3.1 插件作者**　sugiany / UuuNyaa / rintrint / MMD Tools 贡献者 / 晓光忆时
 - **本续更版的功能移植、个人定制与维护：** 晓光忆时。
 - **基础分支：** [UuuNyaa's forked version](https://github.com/UuuNyaa/blender_mmd_tools)，以 MMD Tools 2.10.3 为基础；高版本功能的来源逐项列在 [移植依据](docs/UPSTREAM.md) 中。
 - 3.1 的后台烘焙使用 [MMDBridge](https://github.com/rintrint/mmdbridge)。
