@@ -9,7 +9,7 @@ class MMDModelDebugPanel(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'MMD'
-    bl_order = 4
+    bl_order = 0
 
     @classmethod
     def poll(cls, context):

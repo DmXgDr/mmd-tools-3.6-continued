@@ -74,7 +74,7 @@ class FnCamera:
     def remove_drivers(camera_object: bpy.types.Object):
         camera_object.data.driver_remove('ortho_scale')
         camera_object.driver_remove('rotation_euler')
-        camera_object.data.driver_remove('ortho_scale')
+        camera_object.data.driver_remove('type')
         camera_object.data.driver_remove('lens')
 
 class MigrationFnCamera:
@@ -147,7 +147,25 @@ class MMDCamera:
         return MMDCamera(empty)
 
     @staticmethod
-    def newMMDCameraAnimation(cameraObj, cameraTarget=None, scale=1.0, min_distance=0.1):
+    def newMMDCameraAnimation(cameraObj, cameraTarget=None, scale=1.0, min_distance=0.1, bake_mode='ALL'):
+        from .camera_curves import editable_animation
+        scene = bpy.context.scene
+        frame, subframe = scene.frame_current, scene.frame_subframe
+        try:
+            if bake_mode == 'ROT' and cameraTarget is None:
+                source = cameraObj
+                if source is None and not any(m.camera for m in scene.timeline_markers):
+                    source = scene.camera
+                if source is not None:
+                    result = editable_animation(source, scale)
+                    if result is not None:
+                        return result
+            return MMDCamera._bake_all(cameraObj, cameraTarget, scale, min_distance)
+        finally:
+            scene.frame_set(frame, subframe=subframe)
+
+    @staticmethod
+    def _bake_all(cameraObj, cameraTarget, scale, min_distance):
         scene = bpy.context.scene
         mmd_cam = bpy.data.objects.new(name='Camera', object_data=bpy.data.cameras.new('Camera'))
         SceneOp(bpy.context).link_object(mmd_cam)
@@ -203,7 +221,7 @@ class MMDCamera:
             cam_matrix_world = cameraObj.matrix_world
             cam_target_loc = cameraTarget.matrix_world.translation
             cam_rotation = matmul(cam_matrix_world, matrix_rotation).to_euler(mmd_cam_root.rotation_mode)
-            cam_vec = matmul(cam_matrix_world.to_3x3(), neg_z_vector)
+            cam_vec = matmul(cam_matrix_world.to_quaternion(), neg_z_vector)
             if cameraObj.data.type == 'ORTHO':
                 cam_dis = -(9/5) * cameraObj.data.ortho_scale
                 if cameraObj.data.sensor_fit != 'VERTICAL':

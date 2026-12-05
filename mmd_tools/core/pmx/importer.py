@@ -81,6 +81,8 @@ class PMXImporter:
         self.__armObj = self.__rig.armature()
 
         root['import_folder'] = os.path.dirname(pmxModel.filepath)
+        mmd_root.bridge_model = os.path.abspath(pmxModel.filepath)
+        root['mmd932_import_scale'] = self.__scale
 
         txt = bpy.data.texts.new(obj_name)
         txt.from_string(pmxModel.comment.replace('\r', ''))
@@ -413,6 +415,9 @@ class PMXImporter:
         boneNameTable, specialTipBones = self.__createEditBones(self.__armObj, pmxModel.bones)
         pose_bones = self.__sortPoseBonesByBoneIndex(self.__armObj.pose.bones, boneNameTable)
         self.__boneTable = pose_bones
+        # Assign all IDs before resolving any forward references (IK and append transforms).
+        for i, pose_bone in enumerate(pose_bones):
+            pose_bone.mmd_bone.bone_id = i
         for i, pmx_bone in sorted(enumerate(pmxModel.bones), key=lambda x: x[1].transform_order):
             b_bone = pose_bones[i]
             mmd_bone = b_bone.mmd_bone
@@ -422,7 +427,12 @@ class PMXImporter:
             mmd_bone.transform_order = pmx_bone.transform_order
             mmd_bone.transform_after_dynamics = pmx_bone.transAfterPhis
 
-            if pmx_bone.displayConnection == -1 or pmx_bone.displayConnection == (0.0, 0.0, 0.0):
+            if isinstance(pmx_bone.displayConnection, int):
+                mmd_bone.display_connection_type = 'BONE'
+                mmd_bone.display_connection_bone_id = pmx_bone.displayConnection
+            else:
+                mmd_bone.display_connection_type = 'OFFSET'
+            if pmx_bone.displayConnection in (-1, (0., 0., 0.), [0., 0., 0.]):
                 mmd_bone.is_tip = True
             elif b_bone.name in specialTipBones:
                 mmd_bone.is_tip = True
@@ -547,6 +557,12 @@ class PMXImporter:
             mmd_mat.edge_color = i.edge_color
             mmd_mat.edge_weight = i.edge_size
             mmd_mat.comment = i.comment
+            for index, prop in ((i.texture, 'texture_rel_path'), (i.sphere_texture, 'sphere_texture_rel_path'),
+                                (-1 if i.is_shared_toon_texture else i.toon_texture, 'toon_texture_rel_path')):
+                if index >= 0:
+                    hint = getattr(pmxModel.textures[index], 'relative_hint', '').replace('\\', '/')
+                    if hint and not os.path.isabs(hint) and not os.path.splitdrive(hint)[0] and '..' not in hint.split('/'):
+                        setattr(mmd_mat, prop, hint)
 
             self.__materialFaceCountTable.append(int(i.vertex_count/3))
             self.__meshObj.data.materials.append(mat)
@@ -811,6 +827,75 @@ class PMXImporter:
         for m in self.__model.morphs:
             m.name = utils.uniqueName(m.name or 'Morph', used_names)
             used_names.add(m.name)
+
+    def supplement_physics(self, root, filepath):
+        """Attach physics to an existing model using the normal PMX import path."""
+        self.__rig = Model(root)
+        self.__armObj = self.__rig.armature()
+        if not self.__armObj or root.mmd_root.is_built or any(self.__rig.rigidBodies()) or any(self.__rig.joints()):
+            raise ValueError('请选择有骨架且尚无物理数据的角色')
+        self.__model = pmx.load(filepath)
+        if not self.__model.rigids:
+            raise ValueError('PMX 中没有刚体')
+        self.__scale = root.get('mmd932_import_scale', root.empty_display_size * 0.2)
+        self.__fast_physics = True
+        candidates = collections.defaultdict(set)
+        for bone in self.__armObj.pose.bones:
+            if not bone.is_mmd_shadow_bone:
+                for key in (bone.mmd_bone.name_j, bone.name):
+                    if key:
+                        candidates[key].add(bone.name)
+        self.__boneTable = [None] * len(self.__model.bones)
+        bind_points = []
+        for index in {r.bone for r in self.__model.rigids if r.bone not in (None, -1)}:
+            if not 0 <= index < len(self.__boneTable):
+                raise ValueError('PMX 刚体的骨骼索引无效')
+            source = self.__model.bones[index]
+            names = candidates[source.name]
+            if len(names) != 1:
+                raise ValueError('无法唯一匹配骨骼：' + source.name)
+            self.__boneTable[index] = self.__armObj.pose.bones[next(iter(names))]
+            bind_points.append((Vector(source.location).xzy, self.__boneTable[index].bone.head_local.copy()))
+        if 'mmd932_import_scale' not in root:
+            from statistics import median
+            ratios = [target.dot(point) / point.length_squared for point, target in bind_points if point.length > 0.01]
+            if ratios:
+                self.__scale = median(ratios)
+        if self.__scale <= 0 or any((point * self.__scale - target).length > 0.05 * self.__scale
+                                    for point, target in bind_points):
+            raise ValueError('PMX 与当前骨架的静置位置或缩放不匹配，请选择导入此角色的原 PMX')
+        for joint in self.__model.joints:
+            if not all(0 <= i < len(self.__model.rigids) for i in (joint.src_rigid, joint.dest_rigid)):
+                raise ValueError('关节引用无效：' + joint.name)
+        old_objects = set(bpy.data.objects)
+        old_meshes = set(bpy.data.meshes)
+        old_collections = set(bpy.data.collections)
+        scene = bpy.context.scene
+        if scene.rigidbody_world and scene.rigidbody_world.point_cache.is_baked:
+            raise ValueError('场景已有锁定的刚体烘焙缓存，补载会改变其成员')
+        if scene.rigidbody_world and scene.rigidbody_world.enabled:
+            if any(obj.mmd_type == 'ROOT' and obj != root and obj.mmd_root.is_built for obj in scene.objects):
+                raise ValueError('其他角色的旧物理正在运行，请先停用场景刚体世界，再补载此 PMX')
+        old_world = bool(scene.rigidbody_world)
+        try:
+            with bpyutils.activate_layer_collection(root):
+                self.__importRigids()
+                self.__importJoints()
+        except Exception:
+            created = set(bpy.data.objects) - old_objects
+            if created:
+                bpy.data.batch_remove(created)
+            for mesh in set(bpy.data.meshes) - old_meshes:
+                if not mesh.users:
+                    bpy.data.meshes.remove(mesh)
+            if not old_world and scene.rigidbody_world:
+                bpy.ops.rigidbody.world_remove()
+            for col in set(bpy.data.collections) - old_collections:
+                if not col.users and not col.all_objects:
+                    bpy.data.collections.remove(col)
+            raise
+        root['mmd932_import_scale'] = self.__scale
+        return len(self.__model.rigids), len(self.__model.joints)
 
     def execute(self, **args):
         if 'pmx' in args:

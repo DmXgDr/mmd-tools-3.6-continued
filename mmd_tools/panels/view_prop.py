@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # SUPPORT_UNTIL: 3.3 LTS
 
+from bpy.app.translations import pgettext_iface as iface_
 from bpy.types import Panel
 
 from mmd_tools import bpyutils
@@ -94,5 +95,5 @@ class MMDSDEFPanel(_PanelBase):
         c.operator('mmd_tools.sdef_bind', text='Bind')
         c.operator('mmd_tools.sdef_unbind', text='Unbind')
         row = c.row()
-        row.label(text='Cache Info: %d data'%(len(FnSDEF.g_verts)), icon='INFO')
+        row.label(text=iface_('Cache Info: %d data') % (len(FnSDEF.g_verts)), icon='INFO')
         row.operator('mmd_tools.sdef_cache_reset', text='', icon='X')

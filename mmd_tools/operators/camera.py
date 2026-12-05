@@ -36,6 +36,21 @@ class ConvertToMMDCamera(Operator):
         default='CURRENT',
         )
 
+    curve_mode: EnumProperty(
+        name='动画转换方式',
+        items=[('ALL', '完整烘焙', '按场景帧范围烘焙所有相机通道'),
+               ('ROT', '保留可编辑曲线', '保留可用的位置曲线，将焦距转换为视角，按实际朝向记录旋转')],
+        default='ALL',
+        )
+
+    def draw(self, context):
+        self.layout.prop(self, 'scale')
+        self.layout.prop(self, 'bake_animation')
+        if self.bake_animation:
+            self.layout.prop(self, 'camera_source')
+            self.layout.prop(self, 'curve_mode')
+            self.layout.prop(self, 'min_distance')
+
     min_distance: FloatProperty(
         name='Min Distance',
         description='Minimum distance to camera target when baking animation',
@@ -59,7 +74,7 @@ class ConvertToMMDCamera(Operator):
             target = targets[0] if len(targets) == 1 else None
             if self.camera_source == 'SCENE':
                 obj = None
-            camera = MMDCamera.newMMDCameraAnimation(obj, target, self.scale, self.min_distance).camera()
+            camera = MMDCamera.newMMDCameraAnimation(obj, target, self.scale, self.min_distance, self.curve_mode).camera()
             SceneOp(context).active_object = camera
         else:
             MMDCamera.convertToMMDCamera(context.active_object, self.scale)

@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 import collections
+import gc
+from functools import lru_cache
+from io import BytesIO
 import logging
 import struct
+import os
+import tempfile
 
 
 class InvalidFileError(Exception):
@@ -36,6 +41,8 @@ class Header:
 
 
 class BoneFrameKey:
+    _record = struct.Struct('<I3f4f64b')
+
     def __init__(self):
         self.frame_number = 0
         self.location = []
@@ -43,18 +50,18 @@ class BoneFrameKey:
         self.interp = []
 
     def load(self, fin):
-        self.frame_number, = struct.unpack('<L', fin.read(4))
-        self.location = list(struct.unpack('<fff', fin.read(4*3)))
-        self.rotation = list(struct.unpack('<ffff', fin.read(4*4)))
+        values = self._record.unpack(fin.read(self._record.size))
+        self.frame_number = values[0]
+        self.location = list(values[1:4])
+        self.rotation = list(values[4:8])
         if not any(self.rotation):
             self.rotation = (0, 0, 0, 1)
-        self.interp = list(struct.unpack('<64b', fin.read(64)))
+        self.interp = list(values[8:])
 
     def save(self, fin):
-        fin.write(struct.pack('<L', self.frame_number))
-        fin.write(struct.pack('<fff', *self.location))
-        fin.write(struct.pack('<ffff', *self.rotation))
-        fin.write(struct.pack('<64b', *self.interp))
+        x, y, z = self.location
+        qx, qy, qz, qw = self.rotation
+        fin.write(self._record.pack(self.frame_number, x, y, z, qx, qy, qz, qw, *self.interp))
 
     def __repr__(self):
         return '<BoneFrameKey frame %s, loa %s, rot %s>'%(
@@ -62,6 +69,20 @@ class BoneFrameKey:
             str(self.location),
             str(self.rotation),
             )
+
+
+class _ImportBoneFrameKey:
+    """The importer edits timestamps but only reads transform and control tuples."""
+    __slots__ = ('frame_number', 'location', '_rotation', 'interp')
+    _quaternion = struct.Struct('<4f')
+    _record = BoneFrameKey._record
+    save = BoneFrameKey.save
+    __repr__ = BoneFrameKey.__repr__
+
+    @property
+    def rotation(self):
+        rotation = self._quaternion.unpack(self._rotation)
+        return rotation if any(rotation) else (0, 0, 0, 1)
 
 
 class ShapeKeyFrameKey:
@@ -220,12 +241,36 @@ class _AnimationBase(collections.defaultdict):
     def load(self, fin):
         count, = struct.unpack('<L', fin.read(4))
         logging.info('loading %s... %d', self.__class__.__name__, count)
+        # Bone and morph tracks repeat the same encoded name on every frame.
+        decode = lru_cache(maxsize=1024)(_toShiftJisString)
+        cls = self.frameClass()
         for i in range(count):
-            name = _toShiftJisString(struct.unpack('<15s', fin.read(15))[0])
-            cls = self.frameClass()
+            name = decode(struct.unpack('<15s', fin.read(15))[0])
             frameKey = cls()
             frameKey.load(fin)
             self[name].append(frameKey)
+
+    def load_first_channel_keys(self, fin, name_record):
+        """Read one real key per channel for matching a model before a bake."""
+        count, = struct.unpack('<I', fin.read(4))
+        frame_type = self.frameClass()
+        seen = set()
+        while count:
+            records = min(count, 8192)
+            data = fin.read(records * name_record.size)
+            if len(data) != records * name_record.size:
+                raise struct.error('incomplete VMD keyframes')
+            for index, (raw_name,) in enumerate(name_record.iter_unpack(data)):
+                if raw_name in seen:
+                    continue
+                seen.add(raw_name)
+                name = _toShiftJisString(raw_name)
+                if name not in self:
+                    key = frame_type()
+                    offset = index * name_record.size
+                    key.load(BytesIO(data[offset + 15:offset + name_record.size]))
+                    self[name].append(key)
+            count -= records
 
     def save(self, fin):
         count = sum([len(i) for i in self.values()])
@@ -261,6 +306,8 @@ class _AnimationListBase(list):
 
 
 class BoneAnimation(_AnimationBase):
+    name_record = struct.Struct('<15s96x')
+    _import_record = struct.Struct('<15sI12s16s64s')
     def __init__(self):
         _AnimationBase.__init__(self)
 
@@ -268,8 +315,45 @@ class BoneAnimation(_AnimationBase):
     def frameClass():
         return BoneFrameKey
 
+    def load_for_import(self, fin):
+        """Read fixed-width records in blocks for the importer's read-only tracks."""
+        count, = struct.unpack('<I', fin.read(4))
+        logging.info('loading %s... %d', self.__class__.__name__, count)
+        decode = lru_cache(maxsize=1024)(_toShiftJisString)
+        # Baked files often repeat the identical 64 handle bytes for every key.
+        # Share immutable signed controls for import; File.load() keeps handing
+        # editors independently mutable lists on its normal public path.
+        controls = lru_cache(maxsize=256)(struct.Struct('<64b').unpack)
+        # Physics bones commonly keep their rest translation for the entire
+        # dance. Key by the raw bits so signed zeros survive a VMD round-trip.
+        location = lru_cache(maxsize=256)(struct.Struct('<3f').unpack)
+        record = self._import_record
+        # These keys only reference immutable values. Repeated cyclic-GC
+        # scans while constructing a large track visit the same live keys.
+        pause_gc = count >= 65536 and gc.isenabled()
+        if pause_gc:
+            gc.disable()
+        try:
+            while count:
+                batch = min(count, 8192)
+                data = fin.read(batch * record.size)
+                if len(data) != batch * record.size:
+                    raise struct.error('incomplete VMD bone keyframes')
+                for name, tick, xyz, rotation, interp in record.iter_unpack(data):
+                    key = _ImportBoneFrameKey()
+                    key.frame_number = tick
+                    key.location = location(xyz)
+                    key._rotation = rotation
+                    key.interp = controls(interp)
+                    self[decode(name)].append(key)
+                count -= batch
+        finally:
+            if pause_gc:
+                gc.enable()
+
 
 class ShapeKeyAnimation(_AnimationBase):
+    name_record = struct.Struct('<15s8x')
     def __init__(self):
         _AnimationBase.__init__(self)
 
@@ -338,16 +422,41 @@ class File:
             self.selfShadowAnimation = SelfShadowAnimation()
             self.propertyAnimation = PropertyAnimation()
 
-            self.header.load(fin)
             try:
-                self.boneAnimation.load(fin)
-                self.shapeKeyAnimation.load(fin)
-                self.cameraAnimation.load(fin)
-                self.lampAnimation.load(fin)
-                self.selfShadowAnimation.load(fin)
-                self.propertyAnimation.load(fin)
-            except struct.error:
-                pass # no valid camera/lamp data
+                self.header.load(fin)
+            except struct.error as exc:
+                raise InvalidFileError('VMD 文件头不完整：%s' % path) from exc
+            end = os.fstat(fin.fileno()).st_size
+            sections = (('骨骼', self.boneAnimation), ('表情', self.shapeKeyAnimation),
+                        ('相机', self.cameraAnimation), ('灯光', self.lampAnimation),
+                        ('阴影', self.selfShadowAnimation), ('显示与 IK', self.propertyAnimation))
+            wanted = args.get('sections')
+            names = ('bone', 'morph', 'camera', 'lamp', 'shadow', 'property')
+            strides = (111, 23, 61, 28, 9)
+            for index, (label, section) in enumerate(sections):
+                # Older writers omit trailing sections entirely.
+                if index and fin.tell() == end:
+                    break
+                try:
+                    if wanted is not None and names[index] not in wanted:
+                        count, = struct.unpack('<I', fin.read(4))
+                        if index < len(strides):
+                            fin.seek(count * strides[index], 1)
+                        else:
+                            for _ in range(count):
+                                _, _, switches = struct.unpack('<IBI', fin.read(9))
+                                fin.seek(switches * 21, 1)
+                        if fin.tell() > end:
+                            raise struct.error('incomplete skipped section')
+                    elif args.get('first_channel_keys_only') and isinstance(section, _AnimationBase):
+                        section.load_first_channel_keys(fin, section.name_record)
+                    elif args.get('compact_bone_keys') and isinstance(section, BoneAnimation):
+                        section.load_for_import(fin)
+                    else:
+                        section.load(fin)
+                except struct.error as exc:
+                    raise InvalidFileError('VMD %s段不完整或无效：%s（字节 %d）' %
+                                           (label, path, fin.tell())) from exc
 
     def save(self, **args):
         path = args.get('filepath', self.filepath)
@@ -360,12 +469,19 @@ class File:
         selfShadowAnimation = self.selfShadowAnimation or SelfShadowAnimation()
         propertyAnimation = self.propertyAnimation or PropertyAnimation()
 
-        with open(path, 'wb') as fin:
-            header.save(fin)
-            boneAnimation.save(fin)
-            shapeKeyAnimation.save(fin)
-            cameraAnimation.save(fin)
-            lampAnimation.save(fin)
-            selfShadowAnimation.save(fin)
-            propertyAnimation.save(fin)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                             prefix='.mmd-vmd-', suffix='.tmp', delete=False) as stream:
+                temporary = stream.name
+                for section in (header, boneAnimation, shapeKeyAnimation, cameraAnimation,
+                                lampAnimation, selfShadowAnimation, propertyAnimation):
+                    section.save(stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                os.unlink(temporary)
 

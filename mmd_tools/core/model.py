@@ -28,6 +28,8 @@ class InvalidRigidSettingException(ValueError):
 def _copy_property_group(destination: bpy.types.PropertyGroup, source: bpy.types.PropertyGroup, overwrite: bool = True, replace_name2values: Dict[str,Dict[Any,Any]] = dict()):
     destination_rna_properties = destination.bl_rna.properties
     for name in source.keys():
+        if name in {'physics932_original', 'physics932_result'} and source.bl_rna.identifier == 'MMDRoot':
+            continue
         is_attr = hasattr(source, name)
         value = getattr(source, name) if is_attr else source[name]
         if isinstance(value, bpy.types.PropertyGroup):
@@ -257,6 +259,8 @@ class FnModel:
                 if pose_bone.is_mmd_shadow_bone:
                     continue
                 mmd_bone = pose_bone.mmd_bone
+                if mmd_bone.display_connection_bone_id == bone_id:
+                    mmd_bone.display_connection_bone_id = new_bone_id
                 if mmd_bone.additional_transform_bone_id != bone_id:
                     continue
                 mmd_bone.additional_transform_bone_id = new_bone_id
@@ -965,6 +969,9 @@ class Model:
                 mesh.vertex_groups[old_bone_name].name = new_bone_name
 
     def build(self, non_collision_distance_scale = 1.5, collision_margin = 1e-06):
+        from mmd_tools.operators.physics932 import legacy_conflict, legacy_conflict_message
+        if legacy_conflict(self.armature()):
+            raise ValueError(legacy_conflict_message(self.armature()))
         rigidbody_world_enabled = rigid_body.setRigidBodyWorldEnabled(False)
         scene = bpy.context.scene
         frame, subframe = scene.frame_current, scene.frame_subframe

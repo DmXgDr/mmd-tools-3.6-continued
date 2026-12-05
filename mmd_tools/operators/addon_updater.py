@@ -99,7 +99,7 @@ class UpdateAddon(bpy.types.Operator):
     bl_label = '下载并安装更新'
     bl_description = '校验安装包后更新插件，保留旧版备份；完成后需重启 Blender'
     bl_options = {'INTERNAL'}
-    branch_name: bpy.props.StringProperty(default='')
+    branch_name: bpy.props.StringProperty(name='Branch', default='')
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
     def execute(self, context):

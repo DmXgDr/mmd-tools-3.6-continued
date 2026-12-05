@@ -41,6 +41,21 @@ def _setAdditionalTransformBone(prop, value):
 
 
 class MMDBone(bpy.types.PropertyGroup):
+    display_connection_type: bpy.props.EnumProperty(
+        name='骨尾指向', items=[('AUTO', '自动', '沿用旧工程的骨尾推断方式'),
+                               ('BONE', '目标骨骼', '保存指向目标骨骼的连接'),
+                               ('OFFSET', '坐标偏移', '由骨尾位置计算偏移')], default='AUTO')
+    display_connection_bone_id: bpy.props.IntProperty(name='Bone Tail Target ID', default=-1, min=-1)
+
+    def _get_display_target(self):
+        target = FnBone.from_bone_id(self.id_data, self.display_connection_bone_id) if self.display_connection_bone_id >= 0 else None
+        return target.pose_bone.name if target else ''
+
+    def _set_display_target(self, name):
+        bone = self.id_data.pose.bones.get(name)
+        self.display_connection_bone_id = FnBone(bone).bone_id if bone and bone.mmd_bone != self else -1
+
+    display_connection_bone: bpy.props.StringProperty(name='骨尾目标', get=_get_display_target, set=_set_display_target)
     name_j: bpy.props.StringProperty(
         name='Name',
         description='Japanese Name',
@@ -193,16 +208,28 @@ def _mmd_ik_toggle_set(prop, v):
         _mmd_ik_toggle_update(prop, None)
 
 
+def ik_control_constraints(armature, only=None):
+    controls = {}
+    for owner in armature.pose.bones:
+        for ik in owner.constraints:
+            if ik.type != 'IK' or ik.target != armature or not ik.subtarget:
+                continue
+            if only is not None and ik.subtarget != only:
+                continue
+            if ik.subtarget not in armature.pose.bones:
+                continue
+            constraints = controls.setdefault(ik.subtarget, [])
+            constraints.append(ik)
+            start = owner if ik.use_tail else owner.parent
+            if start:
+                chain = [start] + start.parent_recursive
+                for bone in chain[:ik.chain_count or len(chain)]:
+                    limit = next((c for c in bone.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
+                    if limit and limit not in constraints:
+                        constraints.append(limit)
+    return controls
+
+
 def _mmd_ik_toggle_update(prop, context):
-    v = prop.mmd_ik_toggle
-    #logging.debug('_mmd_ik_toggle_update %s %s', v, prop.name)
-    for b in prop.id_data.pose.bones:
-        for c in b.constraints:
-            if c.type == 'IK' and c.subtarget == prop.name:
-                #logging.debug('   %s %s', b.name, c.name)
-                c.influence = v
-                b = b if c.use_tail else b.parent
-                for b in ([b]+b.parent_recursive)[:c.chain_count]:
-                    c = next((c for c in b.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
-                    if c:
-                        c.influence = v
+    for constraint in ik_control_constraints(prop.id_data, prop.name).get(prop.name, ()):
+        constraint.influence = float(prop.mmd_ik_toggle)

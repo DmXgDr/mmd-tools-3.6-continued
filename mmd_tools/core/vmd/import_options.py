@@ -1,8 +1,19 @@
 """Blender 3.6 import-only timing and selected-model reset helpers."""
 import math
+from bisect import bisect_right
+from struct import Struct
 import bpy
+import numpy as np
 from mathutils import Matrix, Euler
 from ..model import Model
+
+
+_FLOAT32 = Struct('=f')
+
+
+def _key_time(frame):
+    # RNA stores key coordinates as float32, including fractional NLA origins.
+    return _FLOAT32.unpack(_FLOAT32.pack(frame))[0]
 
 
 def selected_model_roots(context):
@@ -58,7 +69,49 @@ def camera_cut_frames(frames):
     return result
 
 
-def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None):
+def _restore_cut_samples(curve, holds):
+    """Use a neighboring baked pose at identified 60 Hz cut samples only."""
+    points = curve.keyframe_points
+    times = [key.co.x for key in points]
+    if not times:
+        return
+    indexed = {t: i for i, t in enumerate(times)}
+    inserts, replace = {}, {}
+    for middle, anchor in holds.items():
+        start, end = _key_time(middle - 1), _key_time(middle + 1)
+        middle, anchor = _key_time(middle), _key_time(anchor)
+        if times[0] > start or times[-1] < end:
+            continue
+        value = curve.evaluate(anchor)
+        if curve.evaluate(middle) == value:
+            continue
+        # Reduced bridge tracks sometimes omit a boundary. A linear/constant
+        # segment can be split exactly. Leave an ambiguous reduced Bezier
+        # alone if restoring one tick would change its wider trajectory.
+        missing = [t for t in (start, end) if t not in indexed]
+        modes = {t: points[bisect_right(times, t) - 1].interpolation for t in missing}
+        if any(mode not in {'CONSTANT', 'LINEAR'} for mode in modes.values()):
+            continue
+        for t, mode in modes.items():
+            inserts[t] = curve.evaluate(t), mode
+        if middle not in indexed:
+            inserts[middle] = value, 'LINEAR'
+        replace[middle] = start, value
+    if not replace:
+        return
+    for t, (value, mode) in sorted(inserts.items()):
+        points.insert(t, value, options={'FAST'}).interpolation = mode
+    # Insertions can reallocate Blender's key array. Take fresh RNA references.
+    keys = {key.co.x: key for key in points}
+    interpolation = 'CONSTANT' if curve.data_path.endswith('.mmd_ik_toggle') else 'LINEAR'
+    for middle, (start, value) in replace.items():
+        keys[middle].co.y = value
+        keys[middle].interpolation = interpolation
+        keys[start].interpolation = interpolation
+    curve.update()
+
+
+def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None, curve_sample_holds=None, scaled_curves=()):
     """Scale a newly imported action about frame zero, then close cut gaps.
 
     Handle coordinates follow exactly the same affine transform as each key.
@@ -67,19 +120,51 @@ def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None):
     """
     cuts = set(cut_frames)
     for curve in action.fcurves:
+        if curve in scaled_curves:
+            curve.update()
+            continue
         scoped_cuts = curve_cut_frames.get(curve.data_path, cuts) if curve_cut_frames else cuts
-        points = list(curve.keyframe_points)
-        original = [float(key.co.x) for key in points]
-        for key, frame in zip(points, original):
-            shift = -1.0 if frame in scoped_cuts else 0.0
-            co, left, right = key.co.copy(), key.handle_left.copy(), key.handle_right.copy()
-            co.x = co.x*2.0 + shift
-            left.x = left.x*2.0 + shift
-            right.x = right.x*2.0 + shift
-            key.co = co
-            key.handle_left = left
-            key.handle_right = right
+        points = curve.keyframe_points
+        bulk = len(points) >= 32
+        if bulk:
+            coords = [np.empty((len(points), 2), dtype=np.float32) for _ in range(3)]
+            properties = ('co', 'handle_left', 'handle_right')
+            for prop, values in zip(properties, coords):
+                points.foreach_get(prop, values.ravel())
+            original = coords[0][:, 0]
+        else:
+            original = [key.co.x for key in points]
+        holds = dict(curve_sample_holds.get(curve.data_path, {})) if curve_sample_holds else {}
+        if scoped_cuts and curve_cut_frames:
+            # A native bridge bake can contain an explicit in-between pose.
+            # Keep the endpoint in place and replace just the middle sample.
+            existing = set(original)
+            discrete = curve.data_path.endswith('.mmd_ik_toggle')
+            dense = {frame for frame in scoped_cuts
+                     if (_key_time(frame - .5) in existing and _key_time(frame) in existing)
+                     or (_key_time(frame) not in existing and not discrete)}
+            holds.update({frame - .5: frame for frame in dense})
+            scoped_cuts = {_key_time(frame) for frame in scoped_cuts - dense}
+        if bulk:
+            moved = np.isin(original, tuple(scoped_cuts)) if scoped_cuts else None
+            for prop, values in zip(properties, coords):
+                values[:, 0] *= 2
+                if moved is not None:
+                    values[moved, 0] -= 1
+                points.foreach_set(prop, values.ravel())
+        else:
+            for key, frame in zip(points, original):
+                shift = -1.0 if frame in scoped_cuts else 0.0
+                co, left, right = key.co.copy(), key.handle_left.copy(), key.handle_right.copy()
+                co.x = co.x*2.0 + shift
+                left.x = left.x*2.0 + shift
+                right.x = right.x*2.0 + shift
+                key.co = co
+                key.handle_left = left
+                key.handle_right = right
         curve.update()
+        if holds:
+            _restore_cut_samples(curve, {2 * middle: 2 * anchor for middle, anchor in holds.items()})
 
 
 def _actions(owner):
@@ -236,7 +321,7 @@ def clear_armature_motion(context, armature):
     return retired
 
 
-def clear_model_motion(context, root):
+def clear_model_motion(context, root, *, bones=True):
     rig = Model(root)
     meshes = list(rig.meshes())
     placeholder = rig.morph_slider.placeholder()
@@ -268,6 +353,7 @@ def clear_model_motion(context, root):
         retired.update(_remove_channels(keys, lambda fc: fc.data_path in keyed_paths))
         for key in keyed:
             key.value = 0.0
-    retired.update(_reset_pose(context, rig.armature()))
+    if bones:
+        retired.update(_reset_pose(context, rig.armature()))
     context.view_layer.update()
     return retired

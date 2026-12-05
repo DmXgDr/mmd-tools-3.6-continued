@@ -25,17 +25,17 @@ _MORPH_SPAN_RATIO = 0.2
 _RETURN_DISTANCE_RATIO = 0.25
 
 
-def _ordered(frames):
+def _ordered(frames, allow_half_frames=False):
     """Keep caller data untouched, including its ordering and quaternion signs."""
     records = list(frames)
     numbered = []
     try:
         for frame in records:
             number = frame.frame_number
-            integer = int(number)
-            if integer != number or integer < 0 or integer > 0xffffffff:
+            tick = number * 2 if allow_half_frames else number
+            if int(tick) != tick or number < 0 or number > 0xffffffff:
                 return [], []
-            numbered.append((integer, frame))
+            numbered.append((number, frame))
     except (AttributeError, TypeError, ValueError, OverflowError):
         return [], []
     if any(a[0] > b[0] for a, b in zip(numbered, numbered[1:])):
@@ -169,7 +169,7 @@ def _is_step(numbers, values, deltas, distance, i, minimum, span_ratio,
 
 
 def detect_bone_cuts(frames, *, minimum_translation=0.1,
-                     minimum_rotation_degrees=12.0):
+                     minimum_rotation_degrees=12.0, allow_half_frames=False):
     """Return conservative per-bone cut frames from VMD BoneFrameKey objects.
 
     Translation is measured in original VMD units, before the import scale.
@@ -185,8 +185,8 @@ def detect_bone_cuts(frames, *, minimum_translation=0.1,
         raise ValueError('minimum_translation must be finite and non-negative')
     if not 0 <= minimum_rotation_degrees <= 180:
         raise ValueError('minimum_rotation_degrees must be between 0 and 180')
-    numbers, records = _ordered(frames)
-    if len(records) < 4:
+    numbers, records = _ordered(frames, allow_half_frames)
+    if len(records) < 4 or not any(b - a == 1 for a, b in zip(numbers, numbers[1:])):
         return set()
     # Fully baked files often repeat thousands of identical keys on unused
     # bones.  Such a track cannot contain a discontinuity; avoid quaternion
@@ -227,7 +227,7 @@ def detect_bone_cuts(frames, *, minimum_translation=0.1,
     return result
 
 
-def detect_morph_cuts(frames, *, minimum_weight_change=0.25):
+def detect_morph_cuts(frames, *, minimum_weight_change=0.25, allow_half_frames=False):
     """Return sustained weight steps; ordinary ramps and short blinks stay put.
 
     A sparse segment with equal endpoint weights is valid holding context;
@@ -236,8 +236,8 @@ def detect_morph_cuts(frames, *, minimum_weight_change=0.25):
     """
     if minimum_weight_change < 0 or not math.isfinite(minimum_weight_change):
         raise ValueError('minimum_weight_change must be finite and non-negative')
-    numbers, records = _ordered(frames)
-    if len(records) < 4:
+    numbers, records = _ordered(frames, allow_half_frames)
+    if len(records) < 4 or not any(b - a == 1 for a, b in zip(numbers, numbers[1:])):
         return set()
     values = []
     for key in records:

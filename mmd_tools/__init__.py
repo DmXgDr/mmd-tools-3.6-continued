@@ -2,11 +2,11 @@
 
 bl_info = {
     "name": "MMD Tools 3.6 续更版",
-    "author": "sugiany / UuuNyaa / MMD Tools contributors / 晓光忆时",
-    "version": (3, 0, 2),
+    "author": "sugiany / UuuNyaa / rintrint / MMD Tools 贡献者 / 晓光忆时",
+    "version": (3, 1, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > MMD Tools Panel",
-    "description": "MMD Tools v3.0.2 · Blender 3.6 非官方续更版 · 高版本功能移植与个人定制",
+    "description": "MMD Tools 3.1 · 分类导入 VMD、MMDBridge 一键烘焙、MMD-Station仿mmd本体物理（实验性）",
     "warning": "",
     "doc_url": "https://github.com/DmXgDr/mmd-tools-3.6-continued#readme",
     "wiki_url": "https://github.com/DmXgDr/mmd-tools-3.6-continued#readme",
@@ -14,7 +14,7 @@ bl_info = {
     "category": "Object",
 }
 
-ENHANCED_RELEASE = "3.0.2"
+ENHANCED_RELEASE = "3.1.0"
 
 # The release version is independent of the existing model-data compatibility
 # marker. Keep the latter stable for previously saved models and integrations.
@@ -33,7 +33,7 @@ from mmd_tools import properties
 
 def menu_func_import(self, _context):
     self.layout.operator(operators.fileio.ImportPmx.bl_idname, text='MikuMikuDance Model (.pmd, .pmx)', icon='OUTLINER_OB_ARMATURE')
-    self.layout.operator(operators.fileio.ImportVmd.bl_idname, text='MikuMikuDance Motion (.vmd)', icon='ANIM')
+    self.layout.operator(operators.fileio.ImportVmd.bl_idname, text='MikuMikuDance VMD (.vmd)', icon='ANIM')
     self.layout.operator(operators.fileio.ImportVpd.bl_idname, text='Vocaloid Pose Data (.vpd)', icon='POSE_HLT')
 
 def menu_func_export(self, _context):

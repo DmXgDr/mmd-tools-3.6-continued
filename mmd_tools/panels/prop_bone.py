@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 from bpy.types import Panel
 
 
@@ -22,9 +23,9 @@ class MMDBonePanel(Panel):
             row = self.layout.column(align=True)
             for name in ik_bone_names:
                 if name in ik_custom_map:
-                    row.prop(bones[name].mmd_bone, 'ik_rotation_constraint', text='IK Angle {%s}'%name)
+                    row.prop(bones[name].mmd_bone, 'ik_rotation_constraint', text=iface_('IK Angle {%s}') % name)
                 else:
-                    row.prop(pose_bone.mmd_bone, 'ik_rotation_constraint', text='IK Angle (%s)'%name)
+                    row.prop(pose_bone.mmd_bone, 'ik_rotation_constraint', text=iface_('IK Angle (%s)') % name)
 
     def draw(self, context):
         pose_bone = context.active_pose_bone or \
@@ -57,6 +58,9 @@ class MMDBonePanel(Panel):
         row = c.row()
         row.prop(mmd_bone, 'is_controllable')
         row.prop(mmd_bone, 'is_tip')
+        layout.prop(mmd_bone, 'display_connection_type')
+        if mmd_bone.display_connection_type == 'BONE':
+            layout.prop_search(mmd_bone, 'display_connection_bone', mmd_bone.id_data.pose, 'bones')
 
         self.__draw_ik_data(pose_bone)
 

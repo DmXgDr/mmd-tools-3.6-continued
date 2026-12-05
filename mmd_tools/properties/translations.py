@@ -18,16 +18,16 @@ MMD_TRANSLATION_ELEMENT_TYPE_ENUM_ITEMS = [
 
 
 class MMDTranslationElement(bpy.types.PropertyGroup):
-    type: bpy.props.EnumProperty(items=MMD_TRANSLATION_ELEMENT_TYPE_ENUM_ITEMS)
-    object: bpy.props.PointerProperty(type=bpy.types.Object)
-    data_path: bpy.props.StringProperty()
+    type: bpy.props.EnumProperty(name='Type', items=MMD_TRANSLATION_ELEMENT_TYPE_ENUM_ITEMS)
+    object: bpy.props.PointerProperty(name='Object', type=bpy.types.Object)
+    data_path: bpy.props.StringProperty(name='Data Path')
     name: bpy.props.StringProperty()
-    name_j: bpy.props.StringProperty()
-    name_e: bpy.props.StringProperty()
+    name_j: bpy.props.StringProperty(name='Japanese Name')
+    name_e: bpy.props.StringProperty(name='English Name')
 
 
 class MMDTranslationElementIndex(bpy.types.PropertyGroup):
-    value: bpy.props.IntProperty()
+    value: bpy.props.IntProperty(name='Value')
 
 
 BATCH_OPERATION_SCRIPT_PRESETS: Dict[str, Tuple[str, str, str, int]] = {
@@ -78,9 +78,9 @@ class MMDTranslation(bpy.types.PropertyGroup):
         if batch_operation_target:
             mmd_translation.batch_operation_target = batch_operation_target
 
-    translation_elements: bpy.props.CollectionProperty(type=MMDTranslationElement)
-    filtered_translation_element_indices_active_index: bpy.props.IntProperty(update=_update_index.__func__)
-    filtered_translation_element_indices: bpy.props.CollectionProperty(type=MMDTranslationElementIndex)
+    translation_elements: bpy.props.CollectionProperty(name='Translation Items', type=MMDTranslationElement)
+    filtered_translation_element_indices_active_index: bpy.props.IntProperty(name='Active Filtered Item', update=_update_index.__func__)
+    filtered_translation_element_indices: bpy.props.CollectionProperty(name='Filtered Items', type=MMDTranslationElementIndex)
 
     filter_japanese_blank: bpy.props.BoolProperty(name='Japanese Blank', default=False, update=_update_query.__func__)
     filter_english_blank: bpy.props.BoolProperty(name='English Blank', default=False, update=_update_query.__func__)
@@ -88,6 +88,7 @@ class MMDTranslation(bpy.types.PropertyGroup):
     filter_selected: bpy.props.BoolProperty(name='Selected', default=False, update=_update_query.__func__)
     filter_visible: bpy.props.BoolProperty(name='Visible', default=False, update=_update_query.__func__)
     filter_types: bpy.props.EnumProperty(
+        name='Filter Types',
         items=MMD_TRANSLATION_ELEMENT_TYPE_ENUM_ITEMS,
         default={'BONE', 'MORPH', 'MATERIAL', 'DISPLAY', 'PHYSICS', },
         options={'ENUM_FLAG'},
@@ -116,4 +117,4 @@ class MMDTranslation(bpy.types.PropertyGroup):
         update=_update_batch_operation_script_preset.__func__,
     )
 
-    batch_operation_script: bpy.props.StringProperty()
+    batch_operation_script: bpy.props.StringProperty(name='Batch Operation Script')

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 import math
 from typing import Dict
 
@@ -47,7 +48,7 @@ class SelectRigidBody(bpy.types.Operator):
         obj = context.active_object
         root = mmd_model.Model.findRoot(obj)
         if root is None:
-            self.report({ 'ERROR' }, "The model root can't be found")
+            self.report({ 'ERROR' }, iface_("The model root can't be found"))
             return { 'CANCELLED' }
 
         rig = mmd_model.Model(root)
@@ -284,6 +285,7 @@ class RemoveRigidBody(bpy.types.Operator):
 class RigidBodyBake(bpy.types.Operator):
     bl_idname = 'mmd_tools.ptcache_rigid_body_bake'
     bl_label = 'Bake'
+    bl_description = '将场景的 Blender 刚体模拟烘焙到物理缓存，供时间轴回放。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context: bpy.types.Context):
@@ -299,6 +301,7 @@ class RigidBodyBake(bpy.types.Operator):
 class RigidBodyDeleteBake(bpy.types.Operator):
     bl_idname = 'mmd_tools.ptcache_rigid_body_delete_bake'
     bl_label = 'Delete Bake'
+    bl_description = '释放场景的 Blender 刚体烘焙缓存，使模拟可以重新计算。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context: bpy.types.Context):
@@ -426,7 +429,7 @@ class AddJoint(bpy.types.Operator):
                 bone_map[i] = arm.data.bones.get(i.mmd_rigid.bone, None)
 
         if len(bone_map) < 2:
-            self.report({ 'ERROR' }, "Please select two or more mmd rigid objects")
+            self.report({ 'ERROR' }, iface_("Please select two or more mmd rigid objects"))
             return { 'CANCELLED' }
 
         utils.selectAObject(root)

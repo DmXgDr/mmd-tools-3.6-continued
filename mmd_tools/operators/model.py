@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 import bpy
 import mmd_tools.core.model as mmd_model
 from bpy.types import Operator
@@ -79,6 +80,10 @@ class BuildRig(Operator):
 
         with activate_layer_collection(root):
             rig = mmd_model.Model(root)
+            from .physics932 import legacy_conflict, legacy_conflict_message
+            if legacy_conflict(rig.armature()):
+                self.report({'ERROR'}, legacy_conflict_message(rig.armature()))
+                return {'CANCELLED'}
             rig.build(self.non_collision_distance_scale, self.collision_margin)
             SceneOp(context).active_object = root
 
@@ -158,7 +163,7 @@ class SetupBoneFixedAxes(Operator):
     def execute(self, context):
         arm = context.active_object
         if not arm or arm.type != 'ARMATURE':
-            self.report({'ERROR'}, 'Active object is not an armature object')
+            self.report({'ERROR'}, iface_('Active object is not an armature object'))
             return {'CANCELLED'}
 
         if self.type == 'APPLY':
@@ -188,7 +193,7 @@ class SetupBoneLocalAxes(Operator):
     def execute(self, context):
         arm = context.active_object
         if not arm or arm.type != 'ARMATURE':
-            self.report({'ERROR'}, 'Active object is not an armature object')
+            self.report({'ERROR'}, iface_('Active object is not an armature object'))
             return {'CANCELLED'}
 
         if self.type == 'APPLY':
@@ -396,6 +401,7 @@ class ConvertToMMDModel(Operator):
 class ResetObjectVisibility(bpy.types.Operator):
     bl_idname = 'mmd_tools.reset_object_visibility'
     bl_label = 'Reset Object Visivility'
+    bl_description = '按当前 MMD 模型的显示设置重新同步子物体的可见性。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     @classmethod
@@ -435,6 +441,7 @@ class ResetObjectVisibility(bpy.types.Operator):
 class AssembleAll(Operator):
     bl_idname = 'mmd_tools.assemble_all'
     bl_label = 'Assemble All'
+    bl_description = '为当前角色装配骨骼附加变换、物理、表情和 SDEF，并启用属性驱动。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context):
@@ -443,7 +450,10 @@ class AssembleAll(Operator):
 
         with activate_layer_collection(root_object):
             rig = mmd_model.Model(root_object)
-
+            from .physics932 import legacy_conflict, legacy_conflict_message
+            if legacy_conflict(rig.armature()):
+                self.report({'ERROR'}, legacy_conflict_message(rig.armature()))
+                return {'CANCELLED'}
             rig.applyAdditionalTransformConstraints()
             rig.build()
             rig.morph_slider.bind()
@@ -458,6 +468,7 @@ class AssembleAll(Operator):
 class DisassembleAll(Operator):
     bl_idname = 'mmd_tools.disassemble_all'
     bl_label = 'Disassemble All'
+    bl_description = '解除当前角色的骨骼附加变换、物理、表情和 SDEF 装配，并关闭属性驱动。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context):

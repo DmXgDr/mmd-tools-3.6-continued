@@ -46,14 +46,14 @@ def _update_drag_drop(self, context):
         drag_drop._jobs.clear()
 
 
-def get_preset_items_for_operator(operator_bl_idname):
+def get_preset_items_for_operator(operator_bl_idname, slot=None):
     """Get preset items for EnumProperty"""
     items = [("__DEFAULT__", "Default", "Use built-in defaults")]
     try:
         from .operators import fileio
 
         presets = fileio.get_available_presets(operator_bl_idname)
-        saved = preset_store.records().get(operator_bl_idname, {}).get('name')
+        saved = preset_store.records().get(slot or operator_bl_idname, {}).get('name')
         if saved and saved != '__DEFAULT__' and saved not in presets:
             presets.append(saved)
         items.extend((preset, preset, f"Use preset: {preset}") for preset in presets)
@@ -67,6 +67,12 @@ def get_pmx_import_preset_items(self, context):
 
 def get_vmd_import_preset_items(self, context):
     return get_preset_items_for_operator("mmd_tools.import_vmd")
+
+def get_vmd_morph_preset_items(self, context):
+    return get_preset_items_for_operator("mmd_tools.import_vmd_morph")
+
+def get_vmd_camera_preset_items(self, context):
+    return get_preset_items_for_operator("mmd_tools.import_vmd_camera")
 
 def get_vpd_import_preset_items(self, context):
     return get_preset_items_for_operator("mmd_tools.import_vpd")
@@ -130,6 +136,17 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         default=0,
     )
 
+    vmd_frame_preference: bpy.props.EnumProperty(
+        name='你的工程帧率偏好', description='决定 VMD 默认导入到哪种时间轴，并选用下方对应的预设。跟随工程时，60 fps 工程用 60，其余用 30', default='SCENE',
+        items=[('SCENE', '跟随工程', '60 fps 工程用 60，其余默认用 30'),
+               ('30', '30 fps', '默认使用 30 fps 动作时间轴'),
+               ('60', '60 fps', '默认使用 60 fps 动作时间轴')])
+    default_vmd_60_import_preset: bpy.props.EnumProperty(
+        name='60 fps VMD 导入预设', description='在 60 fps 模式中自动使用的动作导入设置', default=0,
+        items=lambda self, context: get_preset_items_for_operator('mmd_tools.import_vmd', 'mmd_tools.import_vmd@60'),
+        get=preset_store.callbacks('mmd_tools.import_vmd', 'default_vmd_60_import_preset', 'mmd_tools.import_vmd@60')[0],
+        set=preset_store.callbacks('mmd_tools.import_vmd', 'default_vmd_60_import_preset', 'mmd_tools.import_vmd@60')[1])
+
     default_vmd_import_preset: bpy.props.EnumProperty(
         name="Default VMD Import Operator Preset",
         description="Default preset to use for VMD import operations",
@@ -147,6 +164,15 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         set=preset_store.callbacks('mmd_tools.import_vpd', 'default_vpd_import_preset')[1],
         default=0,
     )
+
+    default_vmd_morph_import_preset: bpy.props.EnumProperty(
+        name="默认 VMD 表情预设", items=get_vmd_morph_preset_items, default=0,
+        get=preset_store.callbacks('mmd_tools.import_vmd_morph', 'default_vmd_morph_import_preset')[0],
+        set=preset_store.callbacks('mmd_tools.import_vmd_morph', 'default_vmd_morph_import_preset')[1])
+    default_vmd_camera_import_preset: bpy.props.EnumProperty(
+        name="默认 VMD 镜头预设", items=get_vmd_camera_preset_items, default=0,
+        get=preset_store.callbacks('mmd_tools.import_vmd_camera', 'default_vmd_camera_import_preset')[0],
+        set=preset_store.callbacks('mmd_tools.import_vmd_camera', 'default_vmd_camera_import_preset')[1])
 
     default_pmx_export_preset: bpy.props.EnumProperty(
         name="Default PMX Export Operator Preset",
@@ -195,7 +221,10 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         layout.label(text='默认操作项预设：')
         layout.prop(self, "default_pmx_import_preset", text="PMX 导入")
         layout.prop(self, "default_pmx_export_preset", text="PMX 导出")
-        layout.prop(self, "default_vmd_import_preset", text="VMD 导入")
+        layout.label(text="你的工程帧率偏好（VMD 导入）")
+        layout.prop(self, "vmd_frame_preference", expand=True)
+        layout.prop(self, "default_vmd_import_preset", text="30 fps VMD 导入预设")
+        layout.prop(self, "default_vmd_60_import_preset", text="60 fps VMD 导入预设")
         layout.prop(self, "default_vmd_export_preset", text="VMD 导出")
         layout.prop(self, "default_vpd_import_preset", text="VPD 导入")
         layout.prop(self, "default_vpd_export_preset", text="VPD 导出")

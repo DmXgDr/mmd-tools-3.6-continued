@@ -1,16 +1,43 @@
 # -*- coding: utf-8 -*-
 
 import logging
+import ast
+from bisect import bisect_right
+from itertools import chain, repeat
 import math
 import re
 from typing import List, Optional, Set
 
 import bpy
 import mathutils
+import numpy as np
 from mmd_tools.core import vmd
 from mmd_tools.core.camera import MMDCamera
 from mmd_tools.core.lamp import MMDLamp
 from mmd_tools.core.vmd.importer import _FnBezier
+from mmd_tools.core.vmd.morph_limits import limited_weights
+
+
+class MorphConflict(ValueError):
+    pass
+
+
+def _same_weights(left, right):
+    # Linear curves coincide throughout if they coincide at the union of knots.
+    def evaluator(keys):
+        times = [k.frame_number for k in keys]
+        def evaluate(frame):
+            i = bisect_right(times, frame) - 1
+            if i < 0:
+                return keys[0].weight
+            if i + 1 == len(keys):
+                return keys[i].weight
+            t = (frame - times[i]) / (times[i + 1] - times[i])
+            return keys[i].weight + t * (keys[i+1].weight - keys[i].weight)
+        return evaluate
+    a, b = evaluator(left), evaluator(right)
+    return all(abs(a(k.frame_number) - b(k.frame_number)) <= 0.000001
+               for keys in (left, right) for k in keys)
 
 
 class _FCurve:
@@ -26,9 +53,40 @@ class _FCurve:
     def setFCurve(self, fcurve: bpy.types.FCurve):
         assert(fcurve.is_valid and self.__fcurve is None)
         self.__fcurve = fcurve
-        self.__sorted_keyframe_points: List[bpy.types.Keyframe] = sorted(self.__fcurve.keyframe_points, key=self.__x_co_0)
+
+    def aligned_coordinates(self, reference_times=None):
+        """Only accept tracks whose legacy sampler emits the stored value and
+        default VMD controls at every key, without splitting a segment."""
+        fc = self.__fcurve
+        if fc is None or len(fc.keyframe_points) < 32 or fc.modifiers:
+            return None
+        points = fc.keyframe_points
+        if reference_times is not None and len(points) != len(reference_times):
+            return None
+        co = np.empty((len(points), 2), dtype=np.float32)
+        points.foreach_get('co', co.ravel())
+        times = co[:, 0]
+        if reference_times is not None and not np.array_equal(reference_times, times):
+            return None
+        if not np.isfinite(co).all() or times[0] < 0 or not np.array_equal(times, np.floor(times)):
+            return None
+        gaps = np.diff(times)
+        if (gaps <= 0).any():
+            return None
+        # A one-frame segment always has default VMD controls. For a longer
+        # gap accept only LINEAR. Other modes use the original curve sampler.
+        longer = gaps != 1
+        if longer.any():
+            modes = np.full(len(points), -1, dtype=np.int32)
+            points.foreach_get('interpolation', modes)
+            linear = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items['LINEAR'].value
+            if np.any(modes[:-1][longer] != linear):
+                return None
+        return co
 
     def frameNumbers(self):
+        if self.__fcurve is not None and self.__sorted_keyframe_points is None:
+            self.__sorted_keyframe_points = sorted(self.__fcurve.keyframe_points, key=self.__x_co_0)
         sorted_keyframe_points = self.__sorted_keyframe_points
         result: Set[int] = set()
         if sorted_keyframe_points is None:
@@ -135,6 +193,32 @@ class VMDExporter:
         self.__frame_end = float('inf')
         self.__bone_converter_cls = vmd.importer.BoneConverter
         self.__ik_fcurves = {}
+
+    def __boneFrameKeys(self, curves):
+        first_channel = curves[0].aligned_coordinates()
+        if first_channel is None:
+            return self.__allFrameKeys(curves)
+        times = first_channel[:, 0]
+        first = int(np.searchsorted(times, self.__frame_start))
+        stop = int(np.searchsorted(times, self.__frame_end, side='right'))
+        # Inside a segment, use the original range sampler (it can split a
+        # Bezier). Before the first key it holds the first value.
+        if (first >= stop or (first > 0 and times[first] != self.__frame_start)
+                or (stop < len(times) and times[stop-1] != self.__frame_end)):
+            return self.__allFrameKeys(curves)
+        channels = [first_channel]
+        for curve in curves[1:]:
+            co = curve.aligned_coordinates(times)
+            if co is None:
+                return self.__allFrameKeys(curves)
+            channels.append(co)
+        controls = ((20, 20), (107, 107))
+        samples = [zip(co[first:stop, 1].tolist(), repeat(controls)) for co in channels]
+        rows = zip(map(int, times[first:stop].tolist()), *samples)
+        if self.__frame_start < times[0]:
+            prefix = (self.__frame_start,) + tuple((float(co[0, 1]), controls) for co in channels)
+            return chain((prefix,), rows)
+        return rows
 
     def __allFrameKeys(self, curves: List[_FCurve]):
         all_frames = set()
@@ -279,7 +363,7 @@ class VMDExporter:
             get_xyzw = self.__xyzw_from_rotation_mode(bone.rotation_mode)
             converter = self.__bone_converter_cls(bone, self.__scale, invert=True)
             prev_rot = None
-            for frame_number, x, y, z, rw, rx, ry, rz in self.__allFrameKeys(bone_curves):
+            for frame_number, x, y, z, rw, rx, ry, rz in self.__boneFrameKeys(bone_curves):
                 key = vmd.BoneFrameKey()
                 key.frame_number = frame_number - self.__frame_start
                 key.location = converter.convert_location([x[0], y[0], z[0]])
@@ -298,7 +382,7 @@ class VMDExporter:
         return vmd_bone_anim
 
 
-    def __exportMorphAnimation(self, meshObj):
+    def __exportMorphAnimation(self, meshObj, use_limits=False, blocked=()):
         if meshObj is None:
             return None
         if meshObj.data.shape_keys is None:
@@ -318,7 +402,10 @@ class VMDExporter:
                     return key_blocks[int(key)]
                 except IndexError:
                     return None
-            return key_blocks.get(eval(key), None)
+            try:
+                return key_blocks.get(ast.literal_eval(key), None)
+            except (SyntaxError, ValueError, TypeError):
+                return None
 
         rePath = re.compile(r'^key_blocks\[(.+)\]\.value$')
         for fcurve in animation_data.action.fcurves:
@@ -333,16 +420,23 @@ class VMDExporter:
                 continue
 
             key_name = kb.name
+            if key_name in blocked:
+                continue
+            if use_limits and (kb.mute or fcurve.mute or not fcurve.is_valid or
+                               (fcurve.group and fcurve.group.mute)):
+                continue
             assert(key_name not in vmd_morph_anim)
             anim = vmd_morph_anim[key_name]
 
-            curve = _FCurve(kb.value)
-            curve.setFCurve(fcurve)
-
-            for frame_number, weight in self.__allFrameKeys([curve]):
+            weights = limited_weights(fcurve, kb, self.__frame_start, self.__frame_end) if use_limits else None
+            if weights is None:
+                curve = _FCurve(kb.value)
+                curve.setFCurve(fcurve)
+                weights = ((frame, weight[0]) for frame, weight in self.__allFrameKeys([curve]))
+            for frame_number, weight in weights:
                 key = vmd.ShapeKeyFrameKey()
                 key.frame_number = frame_number - self.__frame_start
-                key.weight = weight[0]
+                key.weight = weight
                 anim.append(key)
             logging.info('(mesh) frames:%5d  name: %s', len(anim), key_name)
         logging.info('---- morph animations:%5d  source: %s', len(vmd_morph_anim), meshObj.name)
@@ -500,12 +594,28 @@ class VMDExporter:
         if args.get('use_pose_mode', False):
             self.__bone_converter_cls = vmd.importer.BoneConverterPoseMode
 
-        if armature or mesh:
+        if armature or mesh or args.get('morph_meshes'):
             vmdFile = vmd.File()
             vmdFile.header = vmd.Header()
             vmdFile.header.model_name = args.get('model_name', '')
             vmdFile.boneAnimation = self.__exportBoneAnimation(armature)
-            vmdFile.shapeKeyAnimation = self.__exportMorphAnimation(mesh)
+            if 'morph_meshes' in args:
+                merged = vmd.ShapeKeyAnimation()
+                sources = {}
+                for obj in args['morph_meshes']:
+                    blocked = args.get('morph_blocked', {}).get(obj, ())
+                    for name, keys in (self.__exportMorphAnimation(obj, args.get('use_morph_limits', False), blocked) or {}).items():
+                        if not keys:
+                            continue
+                        if name not in merged:
+                            merged[name] = keys
+                            sources[name] = obj.name
+                        elif not _same_weights(merged[name], keys):
+                            raise MorphConflict('表情「%s」在网格「%s」和「%s」上的动画不同。请选中要导出的网格单独导出表情。'
+                                                % (name, sources[name], obj.name))
+                vmdFile.shapeKeyAnimation = merged
+            else:
+                vmdFile.shapeKeyAnimation = self.__exportMorphAnimation(mesh, args.get('use_morph_limits', False))
             vmdFile.propertyAnimation = self.__exportPropertyAnimation(armature)
             vmdFile.save(filepath=filepath)
 

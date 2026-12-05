@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 import os
 import copy
+import filecmp
 import logging
 import math
 import shutil
 import time
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
 
 import mathutils
 import bpy
@@ -19,7 +22,6 @@ from mmd_tools.core.translations import FnTranslations
 from mmd_tools.core.sdef import FnSDEF
 from mmd_tools.core.vmd.importer import BoneConverter, BoneConverterPoseMode
 from mmd_tools import bpyutils
-from mmd_tools.utils import saferelpath
 from mmd_tools.bpyutils import matmul
 from mmd_tools.operators.misc import MoveObject
 
@@ -205,7 +207,7 @@ class __PmxExporter:
         if sort_vertices:
             self.__sortVertices()
 
-    def __exportTexture(self, filepath, image=None):
+    def __exportTexture(self, filepath, image=None, hint=''):
         if filepath.strip() == '':
             if image is None or image.packed_file is None:
                 return -1
@@ -213,50 +215,38 @@ class __PmxExporter:
             if not os.path.splitext(filepath)[1]:
                 filepath += '.png'
         # Use bpy.path to resolve '//' in .blend relative filepaths
+        source_name = filepath
         filepath = bpy.path.abspath(filepath, library=image.library if image else None)
         filepath = os.path.abspath(filepath)
         for i, tex in enumerate(self.__model.textures):
-            if os.path.normcase(tex.path) == os.path.normcase(filepath) and getattr(tex, 'blender_image', None) == image:
+            if (os.path.normcase(tex.path) == os.path.normcase(filepath)
+                    and tex.blender_image == image and tex.hint == hint):
                 return i
         t = pmx.Texture()
         t.path = filepath
         t.blender_image = image
+        t.hint = hint
+        t.source_name = source_name
         self.__model.textures.append(t)
         if not os.path.isfile(t.path) and not (image and image.packed_file):
             logging.warning('  The texture file does not exist: %s', t.path)
         return len(self.__model.textures) - 1
 
     def __copy_textures(self, output_dir, base_folder=''):
-        tex_dir_fallback = os.path.join(output_dir, 'textures')
-        tex_dir_preference = bpyutils.addon_preferences('base_texture_folder', '')
-
         path_set = set() # to prevent overwriting
         tex_copy_list = []
         for texture in self.__model.textures:
             path = texture.path
             image = getattr(texture, 'blender_image', None)
             packed = image.packed_file if image else None
-            tex_dir = output_dir  # restart to the default directory at each loop
             if not os.path.isfile(path) and packed is None:
                 logging.warning('*** skipping texture file which does not exist: %s', path)
                 path_set.add(os.path.normcase(path))
                 continue
-            dst_name = os.path.basename(path)
-            if base_folder:
-                dst_name = saferelpath(path, base_folder, strategy='outside')
-                if dst_name.startswith('..'):
-                    # Check if the texture comes from the preferred folder
-                    if tex_dir_preference:
-                        dst_name = saferelpath(path, tex_dir_preference, strategy='outside')
-                    if dst_name.startswith('..'):
-                        # If the code reaches here the texture is somewhere else
-                        logging.warning('The texture %s is not inside the base texture folder', path)
-                        # Fall back to basename and textures folder
-                        dst_name = os.path.basename(path)
-                        tex_dir = tex_dir_fallback
-            else:
-                tex_dir = tex_dir_fallback
-            dest_path = os.path.join(tex_dir, dst_name)
+            dst_name = _texture_destination(texture, base_folder, self.__texture_depth)
+            dest_path = os.path.join(output_dir, dst_name)
+            if not Path(dest_path).resolve().is_relative_to(Path(output_dir).resolve()):
+                raise ValueError('贴图目标超出导出目录：' + dst_name)
             if packed is not None or os.path.normcase(path) != os.path.normcase(dest_path): # Only copy if the paths are different
                 tex_copy_list.append((texture, path, dest_path, packed))
             else:
@@ -265,10 +255,23 @@ class __PmxExporter:
         for texture, path, dest_path, packed in tex_copy_list:
             counter = 1
             base, ext = os.path.splitext(dest_path)
-            while os.path.normcase(dest_path) in path_set or (packed is not None and os.path.exists(dest_path)):
+            while True:
+                if not Path(dest_path).resolve().is_relative_to(Path(output_dir).resolve()):
+                    raise ValueError('贴图目标超出导出目录：' + dest_path)
+                taken = os.path.normcase(dest_path) in path_set
+                if not taken and not os.path.lexists(dest_path):
+                    break
+                if not taken and os.path.isfile(dest_path):
+                    match = (Path(dest_path).read_bytes() == packed.data if packed is not None
+                             else filecmp.cmp(path, dest_path, shallow=False))
+                    if match:
+                        texture.path = dest_path
+                        break
                 dest_path = '%s_%d%s'%(base, counter, ext)
                 counter += 1
             path_set.add(os.path.normcase(dest_path))
+            if os.path.isfile(dest_path):
+                continue
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
             if packed is not None:
                 # Exact packed bytes, no filename search or source Image changes.
@@ -305,11 +308,11 @@ class __PmxExporter:
         fnMat = FnMaterial(material)
         tex = fnMat.get_texture()
         if tex and tex.type == 'IMAGE' and tex.image:  # Ensure the texture is an image
-            index = self.__exportTexture(tex.image.filepath, image=tex.image)
+            index = self.__exportTexture(tex.image.filepath, image=tex.image, hint=mmd_mat.texture_rel_path)
             p_mat.texture = index
         tex = fnMat.get_sphere_texture()
         if tex and tex.type == 'IMAGE' and tex.image:  # Ensure the texture is an image
-            index = self.__exportTexture(tex.image.filepath, image=tex.image)
+            index = self.__exportTexture(tex.image.filepath, image=tex.image, hint=mmd_mat.sphere_texture_rel_path)
             p_mat.sphere_texture = index
 
         if mmd_mat.is_shared_toon_texture:
@@ -318,7 +321,7 @@ class __PmxExporter:
         else:
             tex = fnMat.get_toon_texture()
             image = tex.image if tex and tex.type == 'IMAGE' else None
-            p_mat.toon_texture = self.__exportTexture(image.filepath if image and image.filepath else mmd_mat.toon_texture, image=image)
+            p_mat.toon_texture = self.__exportTexture(image.filepath if image and image.filepath else mmd_mat.toon_texture, image=image, hint=mmd_mat.toon_texture_rel_path)
             p_mat.is_shared_toon_texture = False
 
         self.__material_name_table.append(material.name)
@@ -356,6 +359,12 @@ class __PmxExporter:
         class _Dummy:
             index = float('inf')
         sorted_bones = sorted(pose_bones, key=lambda x: vtx_grps.get(x.name, _Dummy).index)
+        display_targets = {}
+        for pb in sorted_bones:
+            identifier = pb.mmd_bone.bone_id
+            if identifier >= 0 and not pb.is_mmd_shadow_bone:
+                # A duplicated bone can carry a duplicate ID. Avoid linking to an arbitrary copy.
+                display_targets[identifier] = None if identifier in display_targets else pb
         #sorted_bones = sorted(pose_bones, key=self.__countBoneDepth)
 
         Vector = mathutils.Vector
@@ -412,7 +421,12 @@ class __PmxExporter:
 
                 # a connected child bone is preferred
                 pmx_bone.displayConnection = None
-                for child in bone.children:
+                connection_type = mmd_bone.display_connection_type
+                if connection_type == 'BONE' and not mmd_bone.is_tip:
+                    target = display_targets.get(mmd_bone.display_connection_bone_id)
+                    if target and target != p_bone and (target.head - p_bone.tail).length <= 0.01:
+                        pmx_bone.displayConnection = target.bone
+                for child in bone.children if connection_type == 'AUTO' else ():
                     if (
                         child.use_connect
                         or bool(child.get('mmd_bone_use_connect'))
@@ -423,9 +437,9 @@ class __PmxExporter:
                     ):
                         pmx_bone.displayConnection = child
                         break
-                if not pmx_bone.displayConnection:
+                if pmx_bone.displayConnection is None:
                     if mmd_bone.is_tip:
-                        pmx_bone.displayConnection = -1
+                        pmx_bone.displayConnection = (0., 0., 0.) if connection_type == 'OFFSET' else -1
                     else:
                         tail_loc = __to_pmx_location(p_bone.tail)
                         pmx_bone.displayConnection = tail_loc - pmx_bone.location
@@ -1231,6 +1245,10 @@ class __PmxExporter:
             material_names)
 
     def __loadMeshData(self, meshObj, bone_map):
+        # Temporary viewport enablement has already run. Excluded collections
+        # still have no evaluated object in this view layer.
+        if meshObj.name not in bpy.context.view_layer.objects:
+            return _Mesh({}, [], {})
         show_only_shape_key = meshObj.show_only_shape_key
         active_shape_key_index = meshObj.active_shape_key_index
         meshObj.active_shape_key_index = 0
@@ -1242,7 +1260,7 @@ class __PmxExporter:
         for m in meshObj.modifiers:
             if m.type != 'ARMATURE' or m.object is None:
                 continue
-            if m.object.data.pose_position == 'REST':
+            if getattr(m.object.data, 'pose_position', None) == 'REST':
                 muted_modifiers.append((m, m.show_viewport))
                 m.show_viewport = False
 
@@ -1289,6 +1307,7 @@ class __PmxExporter:
         joints = sorted(args.get('joints', []), key=lambda x: x.name)
 
         self.__scale = args.get('scale', 1.0)
+        self.__texture_depth = args.get('auto_texture_rel_path_depth', 1)
         self.__disable_specular = args.get('disable_specular', False)
         sort_vertices = args.get('sort_vertices', 'NONE')
         if sort_vertices != 'NONE':
@@ -1326,13 +1345,63 @@ class __PmxExporter:
 
         pmx.save(filepath, self.__model, add_uv_count=self.__add_uv_count)
 
+def _texture_destination(texture, base_folder, depth):
+    filename = os.path.basename(texture.path)
+    if texture.hint.strip():
+        hint = PureWindowsPath(texture.hint.strip())
+        if hint.anchor or '..' in hint.parts or any(':' in x for x in hint.parts):
+            raise ValueError('请输入导出目录内的相对贴图路径：' + texture.hint)
+        return (hint.parent / filename).as_posix()
+    raw = texture.source_name
+    source = Path(raw[2:]) if raw.startswith('//') else Path(raw)
+    if source.is_absolute() and base_folder and source.is_relative_to(Path(base_folder)):
+        source = source.relative_to(base_folder)
+    parts = [s for s in source.parent.parts if s not in (source.anchor, '..', '.')]
+    folders = parts if depth < 0 else parts[-depth:] if depth else []
+    return os.path.join(*folders, filename)
+
+
+@contextmanager
+def _visible_for_export(targets):
+    parents = {}
+    for parent in bpy.data.collections:
+        for child in parent.children:
+            parents.setdefault(child, []).append(parent)
+    todo = [c for obj in targets for c in obj.users_collection]
+    collections = set()
+    while todo:
+        collection = todo.pop()
+        if collection not in collections:
+            collections.add(collection)
+            todo.extend(parents.get(collection, ()))
+    changed = []
+    try:
+        for item in (*collections, *targets):
+            if item.hide_viewport:
+                item.hide_viewport = False
+                changed.append(item)
+        if changed:
+            bpy.context.view_layer.update()
+        yield
+    finally:
+        for item in reversed(changed):
+            item.hide_viewport = True
+        if changed:
+            bpy.context.view_layer.update()
+
+
 def export(filepath, **kwargs):
     logging.info('****************************************')
     logging.info(' %s module'%__name__)
     logging.info('----------------------------------------')
     start_time = time.time()
     exporter = __PmxExporter()
-    exporter.execute(filepath, **kwargs)
+    targets = {obj for obj in (kwargs.get('root'), kwargs.get('armature')) if obj is not None}
+    for key in ('meshes', 'rigid_bodies', 'joints'):
+        kwargs[key] = list(kwargs.get(key) or ())
+        targets.update(kwargs[key])
+    with _visible_for_export(targets):
+        exporter.execute(filepath, **kwargs)
     logging.info(' Finished exporting the model in %f seconds.', time.time() - start_time)
     logging.info('----------------------------------------')
     logging.info(' %s module'%__name__)

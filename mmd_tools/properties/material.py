@@ -86,6 +86,9 @@ def _setNameJ(prop, value):
 
 
 class MMDMaterial(bpy.types.PropertyGroup):
+    texture_rel_path: bpy.props.StringProperty(name='基础贴图相对路径', description='复制贴图时使用的相对路径，例如 hair/mask.png')
+    sphere_texture_rel_path: bpy.props.StringProperty(name='球面贴图相对路径', description='复制球面贴图时使用的相对路径')
+    toon_texture_rel_path: bpy.props.StringProperty(name='Toon 贴图相对路径', description='复制非共享 Toon 贴图时使用的相对路径')
     """ マテリアル
     """
     name_j: bpy.props.StringProperty(

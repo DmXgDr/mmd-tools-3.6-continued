@@ -1,5 +1,6 @@
 # Copyright 2025 MMD Tools authors. GPL-3.0-or-later.
 # Bone-only backport from v4.5.14 operators/model_validation.py.
+from bpy.app.translations import pgettext_iface as iface_
 import logging
 import os
 import bpy
@@ -86,13 +87,13 @@ class MMDModelValidateBones(Operator):
     def execute(self, context):
         root = FnModel.find_root_object(context.active_object)
         if root is None:
-            self.report({"ERROR"}, "No MMD model selected")
+            self.report({"ERROR"}, iface_("No MMD model selected"))
             log_message("MMD Validation", "No MMD model selected", "ERROR")
             return {"CANCELLED"}
 
         armature = FnModel.find_armature_object(root)
         if armature is None:
-            self.report({"ERROR"}, "No armature found in model")
+            self.report({"ERROR"}, iface_("No armature found in model"))
             log_message("MMD Validation", "No armature found in model", "ERROR")
             return {"CANCELLED"}
 
@@ -152,13 +153,13 @@ class MMDModelFixBoneIssues(Operator):
     def execute(self, context):
         root = FnModel.find_root_object(context.active_object)
         if root is None:
-            self.report({"ERROR"}, "No MMD model selected")
+            self.report({"ERROR"}, iface_("No MMD model selected"))
             log_message("MMD Fix", "No MMD model selected", "ERROR")
             return {"CANCELLED"}
 
         armature = FnModel.find_armature_object(root)
         if armature is None:
-            self.report({"ERROR"}, "No armature found in model")
+            self.report({"ERROR"}, iface_("No armature found in model"))
             log_message("MMD Fix", "No armature found in model", "ERROR")
             return {"CANCELLED"}
 

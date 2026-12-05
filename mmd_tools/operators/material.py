@@ -1,3 +1,4 @@
+from bpy.app.translations import pgettext_iface as iface_
 from collections import defaultdict
 # -*- coding: utf-8 -*-
 
@@ -9,6 +10,68 @@ from mmd_tools import cycles_converter
 from mmd_tools.core.material import FnMaterial
 from mmd_tools.core.exceptions import MaterialNotFoundError
 from mmd_tools.core.shader import _NodeGroupUtils
+
+class SortMaterials(Operator):
+    bl_idname = 'mmd_tools.sort_materials'
+    bl_label = 'Sort Materials'
+    bl_description = 'Sort the material slots on the active mesh'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    sort_method: bpy.props.EnumProperty(
+        name='Sort By',
+        items=[('NAME', 'Blender Name', ''), ('NAME_J', 'Japanese MMD Name', ''),
+               ('NAME_E', 'English MMD Name', ''), ('ID', 'Material ID', '')],
+        default='NAME',
+    )
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH' and obj.mmd_type == 'NONE'
+
+    def execute(self, context):
+        obj = context.active_object
+        mesh = obj.data
+        materials = [slot.material for slot in obj.material_slots]
+        if any(mat is None for mat in materials):
+            self.report({'WARNING'}, '请先填充或移除空材质槽。')
+            return {'CANCELLED'}
+        field = {'NAME_J': 'name_j', 'NAME_E': 'name_e', 'ID': 'material_id'}.get(self.sort_method)
+        keys = [getattr(mat.mmd_material, field) if field else mat.name for mat in materials]
+        order = sorted(range(len(keys)), key=keys.__getitem__)
+        if order == list(range(len(keys))):
+            return {'FINISHED'}
+        users = [o for o in bpy.data.objects if o.type == 'MESH' and o.data == mesh]
+        if any(id_data.library for id_data in [mesh, *users]):
+            self.report({'WARNING'}, '共享此网格的链接数据只读，无法同步材质顺序。')
+            return {'CANCELLED'}
+
+        # A mesh owns the face indices and DATA slots. Each user can separately
+        # override any slot, including with an empty material.
+        mapped = {old: new for new, old in enumerate(order)}
+        data_mats = list(mesh.materials)
+        overrides = [(user, user.active_material_index,
+                      [(slot.link, slot.material) for slot in user.material_slots]) for user in users]
+        if mesh.is_editmode:
+            import bmesh
+            bm = bmesh.from_edit_mesh(mesh)
+            for face in bm.faces:
+                face.material_index = mapped.get(face.material_index, face.material_index)
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+        else:
+            for face in mesh.polygons:
+                face.material_index = mapped.get(face.material_index, face.material_index)
+        for new, old in enumerate(order):
+            mesh.materials[new] = data_mats[old]
+        for user, active, slots in overrides:
+            for new, old in enumerate(order):
+                link, material = slots[old]
+                slot = user.material_slots[new]
+                slot.link = link
+                if link == 'OBJECT':
+                    slot.material = material
+            user.active_material_index = mapped.get(active, active)
+        return {'FINISHED'}
 
 class ConvertMaterialsForCycles(Operator):
     bl_idname = 'mmd_tools.convert_materials_for_cycles'
@@ -44,7 +107,7 @@ class ConvertMaterialsForCycles(Operator):
         try:
             context.scene.render.engine = 'CYCLES'
         except:
-            self.report({'ERROR'}, ' * Failed to change to Cycles render engine.')
+            self.report({'ERROR'}, iface_(' * Failed to change to Cycles render engine.'))
             return {'CANCELLED'}
         for obj in (x for x in context.selected_objects if x.type == 'MESH'):
             cycles_converter.convertToCyclesShader(obj, use_principled=self.use_principled, clean_nodes=self.clean_nodes)
@@ -182,7 +245,7 @@ class MoveMaterialUp(Operator):
             FnMaterial.swap_materials(obj, current_idx, prev_index,
                                       reverse=True, swap_slots=True)
         except MaterialNotFoundError:
-            self.report({'ERROR'}, 'Materials not found')
+            self.report({'ERROR'}, iface_('Materials not found'))
             return { 'CANCELLED' }
         obj.active_material_index = prev_index
 
@@ -208,7 +271,7 @@ class MoveMaterialDown(Operator):
             FnMaterial.swap_materials(obj, current_idx, next_index,
                                       reverse=True, swap_slots=True)
         except MaterialNotFoundError:
-            self.report({'ERROR'}, 'Materials not found')
+            self.report({'ERROR'}, iface_('Materials not found'))
             return { 'CANCELLED' }
         obj.active_material_index = next_index
         return { 'FINISHED' }
@@ -233,7 +296,7 @@ class EdgePreviewSetup(Operator):
         from mmd_tools.core.model import Model
         root = Model.findRoot(context.active_object)
         if root is None:
-            self.report({'ERROR'}, 'Select a MMD model')
+            self.report({'ERROR'}, iface_('Select a MMD model'))
             return {'CANCELLED'}
 
         rig = Model(root)
@@ -244,7 +307,7 @@ class EdgePreviewSetup(Operator):
             from mmd_tools.bpyutils import Props
             scale = 0.2*getattr(rig.rootObject(), Props.empty_display_size)
             counts = sum(self.__create_toon_edge(obj, scale) for obj in rig.meshes())
-            self.report({'INFO'}, 'Created %d toon edge(s)'%counts)
+            self.report({'INFO'}, iface_('Created %d toon edge(s)')%counts)
         return {'FINISHED'}
 
     def __clean_toon_edge(self, obj):
@@ -418,7 +481,7 @@ class MergeMaterials(Operator):
     def merge_materials_for_object(self, context, obj):
         """Merge materials with same texture for a single object"""
         if not obj.data.materials:
-            self.report({"INFO"}, f"Object '{obj.name}' has no materials")
+            self.report({"INFO"}, iface_("Object '{name}' has no materials").format(name=obj.name))
             return
 
         # Map texture paths to material indices and names
@@ -444,7 +507,7 @@ class MergeMaterials(Operator):
         materials_to_merge = {path: materials for path, materials in texture_to_materials.items() if len(materials) > 1}
 
         if not materials_to_merge:
-            self.report({"INFO"}, f"No materials to merge in object '{obj.name}'")
+            self.report({"INFO"}, iface_("No materials to merge in object '{name}'").format(name=obj.name))
             return
 
         # Process each texture group
@@ -478,8 +541,8 @@ class MergeMaterials(Operator):
         bpy.ops.object.material_slot_remove_unused()
 
         merged_count = sum(len(details["sources"]) for details in merge_details)
-        self.report({"INFO"}, f"Object '{obj.name}': Merged {merged_count} materials")
+        self.report({"INFO"}, iface_("Object '{name}': Merged {count} materials").format(name=obj.name, count=merged_count))
 
         for details in merge_details:
             sources_text = ", ".join(details["sources"])
-            self.report({"INFO"}, f"Same Texture '{details['texture']}': Merged materials [{sources_text}] into '{details['target']}'")
+            self.report({"INFO"}, iface_("Same Texture '{texture}': Merged materials [{sources}] into '{target}'").format(texture=details['texture'], sources=sources_text, target=details['target']))

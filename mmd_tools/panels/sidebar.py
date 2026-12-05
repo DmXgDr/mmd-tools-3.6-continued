@@ -10,6 +10,7 @@ from mmd_tools.core.sdef import FnSDEF
 class MMDToolsSceneSetupPanel(bpy.types.Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_scene_setup'
     bl_label = 'Scene Setup'
+    bl_order = 1
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'MMD'
@@ -23,11 +24,13 @@ class MMDToolsSceneSetupPanel(bpy.types.Panel):
             'wm.url_open', text='MMD Tools/Manual', icon='URL'
         ).url = self.__LANGUAGE_MANUAL_URL.get(context.preferences.view.language, 'https://mmd-blender.fandom.com/wiki/MMD_Tools/Manual')
 
-        self.draw_io()
+        self.draw_io(context)
+        from mmd_tools.operators import bridge_bake
+        bridge_bake.draw(self.layout, context)
         self.draw_timeline(context)
         self.draw_rigid_body(context)
 
-    def draw_io(self):
+    def draw_io(self, context):
         row = self.layout.row()
         col = row.column(align=True)
         col.label(text='Model:', icon='OUTLINER_OB_ARMATURE')
@@ -35,7 +38,7 @@ class MMDToolsSceneSetupPanel(bpy.types.Panel):
         col.operator('mmd_tools.export_pmx', text='Export')
 
         col = row.column(align=True)
-        col.label(text='Motion:', icon='ANIM')
+        col.label(text='VMD', icon='ANIM')
         col.operator('mmd_tools.import_vmd', text='Import')
         col.operator('mmd_tools.export_vmd', text='Export')
 
@@ -89,6 +92,7 @@ class MMDToolsSceneSetupPanel(bpy.types.Panel):
 class MMDToolsModelSetupPanel(bpy.types.Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_model_setup'
     bl_label = 'Model Setup'
+    bl_order = 2
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'MMD'
@@ -98,6 +102,9 @@ class MMDToolsModelSetupPanel(bpy.types.Panel):
         mmd_root_object = model.Model.findRoot(active_object)
 
         if mmd_root_object is None:
+            from mmd_tools.operators import timeline_physics
+            if timeline_physics.active():
+                self.layout.operator('mmd_tools.stop_preview_physics932')
             self.layout.label(text='Select a MMD Model')
             return
 
@@ -151,23 +158,59 @@ class MMDToolsModelSetupPanel(bpy.types.Panel):
         row.operator('mmd_tools.apply_additional_transform', text='Bone', icon='CONSTRAINT_BONE')
         row.operator('mmd_tools.clean_additional_transform', text='', icon='TRASH')
 
-        col.operator('mmd_tools.repair_additional_rotation', icon='CONSTRAINT_BONE')
-
         row = grid.row(align=True)
         row.operator('mmd_tools.morph_slider_setup', text='Morph', icon='SHAPEKEY_DATA').type = 'BIND'
         row.operator('mmd_tools.morph_slider_setup', text='', icon='TRASH').type = 'UNBIND'
 
-        row = grid.row(align=True)
-        row.active = getattr(context.scene.rigidbody_world, 'enabled', False)
-
         mmd_root = mmd_root_object.mmd_root
-        if not mmd_root.is_built:
-            row.operator('mmd_tools.build_rig', text='Physics', icon='PHYSICS', depress=False)
-        else:
-            row.operator('mmd_tools.clean_rig', text='Physics', icon='PHYSICS', depress=True)
-
         row = grid.row(align=True)
         row.prop(mmd_root, 'use_property_driver', text='Property', toggle=True, icon='DRIVER')
+        col.operator('mmd_tools.repair_additional_rotation', icon='CONSTRAINT_BONE')
+        col.prop(context.window_manager, 'mmd_tools_show_station_physics', icon='PHYSICS', toggle=True)
+        if context.window_manager.mmd_tools_show_station_physics:
+            self.draw_station_physics(col.box(), mmd_root_object)
+        col.prop(mmd_root, 'show_legacy_physics', icon='TRIA_DOWN' if mmd_root.show_legacy_physics else 'TRIA_RIGHT', emboss=False)
+        if mmd_root.show_legacy_physics:
+            row=col.row()
+            row.enabled=mmd_root.is_built or getattr(context.scene.rigidbody_world,'enabled',False)
+            row.operator('mmd_tools.clean_rig' if mmd_root.is_built else 'mmd_tools.build_rig',
+                         text='解除旧物理装配' if mmd_root.is_built else '构建旧物理')
+
+    @staticmethod
+    def draw_station_physics(box, mmd_root_object):
+        mmd_root = mmd_root_object.mmd_root
+        from mmd_tools.operators import timeline_physics
+        warmup = box.column()
+        warmup.enabled = not (timeline_physics.active() and timeline_physics.owns(model.FnModel.find_armature(mmd_root_object)))
+        warmup.prop(mmd_root, 'physics932_use_rest_transition')
+        if mmd_root.physics932_use_rest_transition:
+            warmup.prop(mmd_root, 'physics932_preroll_frames', text='首姿预热（30 fps 帧）')
+        else:
+            warmup.prop(mmd_root, 'physics932_warmup_seconds')
+        warmup.prop(mmd_root, 'physics932_use_history')
+        warmup.prop(mmd_root, 'physics932_stabilize_joints')
+        if timeline_physics.active():
+            box.operator('mmd_tools.stop_preview_physics932', icon='PAUSE')
+        else:
+            box.operator('mmd_tools.preview_physics932', icon='PLAY')
+        if timeline_physics.label():
+            box.label(text=timeline_physics.label())
+        box.operator('mmd_tools.bake_physics932')
+        rigid_group = model.FnModel.find_rigid_group(mmd_root_object)
+        if not rigid_group or not rigid_group.children:
+            box.operator('mmd_tools.supplement_physics')
+        if mmd_root.physics932_result:
+            arm = model.FnModel.find_armature(mmd_root_object)
+            using = arm and arm.animation_data and arm.animation_data.action == mmd_root.physics932_result
+            control = box.row()
+            control.enabled = bool(using) or not mmd_root.is_built
+            control.operator('mmd_tools.switch_physics932', text='恢复原动作' if using else '使用烘焙动作').original = bool(using)
+        if mmd_root.is_built:
+            from mmd_tools.operators.physics932 import legacy_conflict
+            if legacy_conflict(model.FnModel.find_armature(mmd_root_object)):
+                box.label(text='有两套物理正在驱动角色，请恢复原动作或静音烘焙片段', icon='ERROR')
+            else:
+                box.label(text='当前角色已构建旧物理，烘焙结果将单独保留')
 
     __toggle_items_ttl = 0.0
     __toggle_items_cache = None
@@ -244,5 +287,7 @@ class MMDToolsModelSetupPanel(bpy.types.Panel):
         col.label(text='Misc:', icon='TOOL_SETTINGS')
         grid = col.grid_flow(row_major=True)
         grid.row(align=True).operator('mmd_tools.global_translation_popup', text='(Experimental) Global Translation')
+        if len(mmd_root_object.mmd_root.translation.translation_elements):
+            grid.row().operator('mmd_tools.clear_translation_cache')
         grid.row(align=True).operator('mmd_tools.change_mmd_ik_loop_factor', text='Change MMD IK Loop Factor')
         grid.row(align=True).operator('mmd_tools.clean_duplicated_material_morphs')

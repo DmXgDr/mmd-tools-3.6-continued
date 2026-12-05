@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 import re
 
 import bpy
@@ -63,7 +64,7 @@ class MoveObject(Operator, utils.ItemMoveOp):
         obj = context.active_object
         objects = self.__get_objects(obj)
         if obj not in objects:
-            self.report({ 'ERROR' }, 'Can not move object "%s"'%obj.name)
+            self.report({ 'ERROR' }, iface_('Can not move object "%s"')%obj.name)
             return { 'CANCELLED' }
 
         objects.sort(key=lambda x: x.name)
@@ -131,6 +132,7 @@ class CleanShapeKeys(Operator):
 class SeparateByMaterials(Operator):
     bl_idname = 'mmd_tools.separate_by_materials'
     bl_label = 'Separate By Materials'
+    bl_description = '按材质把当前网格拆成多个网格物体。'
     bl_options = {'REGISTER', 'UNDO'}
 
     clean_shape_keys: bpy.props.BoolProperty(
@@ -190,7 +192,7 @@ class JoinMeshes(Operator):
         obj = context.active_object
         root = mmd_model.Model.findRoot(obj)
         if root is None:
-            self.report({ 'ERROR' }, 'Select a MMD model')
+            self.report({ 'ERROR' }, iface_('Select a MMD model'))
             return { 'CANCELLED' }
 
         bpy.ops.mmd_tools.clear_temp_materials()
@@ -200,7 +202,7 @@ class JoinMeshes(Operator):
         rig = mmd_model.Model(root)
         meshes_list = sorted(rig.meshes(), key=lambda x: x.name)
         if not meshes_list:
-            self.report({ 'ERROR' }, 'The model does not have any meshes')
+            self.report({ 'ERROR' }, iface_('The model does not have any meshes'))
             return { 'CANCELLED' }
         active_mesh = meshes_list[0]
 
@@ -231,18 +233,19 @@ class AttachMeshesToMMD(Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     add_armature_modifier: bpy.props.BoolProperty(
+        name='Add Armature Modifier',
         default=True
     )
 
     def execute(self, context: bpy.types.Context):
         root = mmd_model.FnModel.find_root(context.active_object)
         if root is None:
-            self.report({ 'ERROR' }, 'Select a MMD model')
+            self.report({ 'ERROR' }, iface_('Select a MMD model'))
             return { 'CANCELLED' }
 
         armObj = mmd_model.FnModel.find_armature(root)
         if armObj is None:
-            self.report({ 'ERROR' }, 'Model Armature not found')
+            self.report({ 'ERROR' }, iface_('Model Armature not found'))
             return { 'CANCELLED' }
 
         mmd_model.FnModel.attach_meshes(root, context.visible_objects, self.add_armature_modifier)

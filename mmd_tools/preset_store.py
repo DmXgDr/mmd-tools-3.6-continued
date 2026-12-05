@@ -48,22 +48,22 @@ def save(operator, name, code=None):
         print('MMD Tools: 无法保存默认预设选择:', exc)
 
 
-def source(operator, name):
+def source(operator, name, slot=None):
     from .operators.fileio import get_preset_directories
     for folder in get_preset_directories(operator):
         path = os.path.join(folder, name + '.py')
         if os.path.isfile(path):
             with open(path, encoding='utf-8-sig') as stream:
                 return stream.read()
-    saved = records().get(operator, {})
+    saved = records().get(slot or operator, {})
     return saved.get('code') if saved.get('name') == name else None
 
 
-def callbacks(operator, property_name):
+def callbacks(operator, property_name, slot=None):
     def get(self):
         from .preferences import get_preset_items_for_operator
-        items = get_preset_items_for_operator(operator)
-        saved = records().get(operator)
+        items = get_preset_items_for_operator(operator, slot)
+        saved = records().get(slot or operator)
         if saved is None:
             # Public installs start at built-in defaults. Never import the custom
             # edition's remembered selections; user-created presets remain selectable.
@@ -74,6 +74,6 @@ def callbacks(operator, property_name):
 
     def set(self, value):
         from .preferences import get_preset_items_for_operator
-        name = get_preset_items_for_operator(operator)[value][0]
-        save(operator, name, source(operator, name) if name != '__DEFAULT__' else None)
+        name = get_preset_items_for_operator(operator, slot)[value][0]
+        save(slot or operator, name, source(operator, name, slot) if name != '__DEFAULT__' else None)
     return get, set

@@ -44,6 +44,9 @@ class FileReadStream(FileStream):
         self.__offset = 0
         FileStream.__init__(self, path, self.__fin, pmx_header)
 
+    def tell(self):
+        return self.__offset
+
     def __read(self, size):
         if size < 0:
             raise InvalidFileError('Negative read length: %d' % size)
@@ -807,7 +810,8 @@ class Texture:
         return '<Texture path %s>'%str(self.path)
 
     def load(self, fs):
-        self.path = fs.readStr()
+        self.relative_hint = fs.readStr()
+        self.path = self.relative_hint
         self.path = self.path.replace('\\', os.path.sep)
         if not os.path.isabs(self.path):
             self.path = os.path.normpath(os.path.join(os.path.dirname(fs.path()), self.path))
@@ -1412,7 +1416,7 @@ class Display:
             elif disp_type == 1:
                 index = fs.readMorphIndex()
             else:
-                raise Exception('invalid value.')
+                raise InvalidFileError('Invalid PMX display element type: %d' % disp_type)
             self.data.append((disp_type, index))
         logging.debug('the number of display elements: %d', len(self.data))
 

@@ -327,6 +327,8 @@ class _MorphSlider:
             obj.parent = root
             SceneOp(bpy.context).link_object(obj)
         if obj and obj.data.shape_keys is None:
+            if binded and not create:
+                return None
             key = obj.shape_key_add(name='--- morph sliders ---')
             key.mute = True
             obj.active_shape_key_index = 0
@@ -357,6 +359,37 @@ class _MorphSlider:
         if key_blocks[0].mute:
             return None
         return key_blocks.get(morph_name, None)
+
+    def vmd_blocked_keys(self, meshes, controller):
+        """Route vertex animation by the drivers that actually control each key."""
+        if controller is None:
+            return {}
+        controls = controller.data.shape_keys.key_blocks
+        slider_paths = {'data.shape_keys.' + k.path_from_id('value'): k.name for k in controls}
+        bound, loose, blocked = set(), set(), {}
+        for mesh in meshes:
+            keys = mesh.data.shape_keys
+            if not keys:
+                continue
+            names = set()
+            paths = {k.path_from_id('value'): k for k in keys.key_blocks}
+            for curve in keys.animation_data.drivers if keys.animation_data else ():
+                key = paths.get(curve.data_path)
+                if key is None or curve.mute:
+                    continue
+                names.add(key.name)
+                for variable in curve.driver.variables:
+                    for target in variable.targets:
+                        if target.id == controller and target.data_path in slider_paths:
+                            bound.add(slider_paths[target.data_path])
+                            if key.name.startswith('mmd_bind'):
+                                names.add(key.relative_key.name)
+            blocked[mesh] = names
+            loose.update(k.name for k in keys.key_blocks if k.name not in names)
+        root = self.__rig.rootObject().mmd_root
+        other_morphs = {m.name for group in (root.group_morphs, root.bone_morphs, root.uv_morphs, root.material_morphs) for m in group}
+        blocked[controller] = loose - bound - other_morphs
+        return blocked
 
     def create(self):
         self.__rig.loadMorphs()

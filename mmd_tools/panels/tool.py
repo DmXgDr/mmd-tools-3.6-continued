@@ -40,6 +40,7 @@ class _PanelBase(object):
 class MMDModelProductionPanel(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_model_production'
     bl_label = 'Model Production'
+    bl_order = 3
     bl_context = ''
 
     def draw(self, context):
@@ -216,6 +217,7 @@ class MMDDisplayItemMenu(Menu):
 class MMDDisplayItemsPanel(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_display_items'
     bl_label = 'Display Panel'
+    bl_order = 10
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
@@ -391,6 +393,7 @@ class MMDMorphMenu(Menu):
 class MMDMorphToolsPanel(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_morph_tools'
     bl_label = 'Morph Tools'
+    bl_order = 4
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
@@ -566,6 +569,10 @@ class MMDMorphToolsPanel(_PanelBase, Panel):
         row.operator(operators.morph.ApplyBoneMorph.bl_idname, text='Apply')
         row.operator(operators.morph.ClearBoneMorphView.bl_idname, text='Clear')
 
+        row = col.row(align=True)
+        row.operator('mmd_tools.convert_bone_morph_to_vertex_morph', icon='SHAPEKEY_DATA')
+        row.operator('mmd_tools.batch_convert_bone_morph_to_vertex_morph', text='', icon='LINENUMBERS_ON')
+
         col.label(text=bpy.app.translations.pgettext_iface('Bone Offsets (%d)')%len(morph.data))
         data = self._template_morph_offset_list(col, morph, 'MMD_TOOLS_UL_BoneMorphOffsets')
         if data is None:
@@ -606,6 +613,12 @@ class MMDMorphToolsPanel(_PanelBase, Panel):
         row.operator('mmd_tools.morph_offset_remove', text='', icon='X').all = True
 
     def _draw_group_data(self, context, rig, col, morph):
+        if any(offset.morph_type != 'vertex_morphs' for offset in morph.data):
+            col.label(text='Only vertex offsets are converted', icon='INFO')
+        row = col.row(align=True)
+        row.operator('mmd_tools.convert_group_morph_to_vertex_morph', icon='SHAPEKEY_DATA')
+        row.operator('mmd_tools.batch_convert_group_morph_to_vertex_morph', text='', icon='LINENUMBERS_ON')
+
         col.label(text=bpy.app.translations.pgettext_iface('Group Offsets (%d)')%len(morph.data))
         item = self._template_morph_offset_list(col, morph, 'MMD_TOOLS_UL_GroupMorphOffsets')
         if item is None:
@@ -714,6 +727,7 @@ class MMDRigidbodyMenu(Menu):
 class MMDRigidbodySelectorPanel(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_rigidbody_list'
     bl_label = 'Rigid Bodies'
+    bl_order = 6
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
@@ -771,6 +785,7 @@ class MMDJointMenu(Menu):
 class MMDJointSelectorPanel(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_joint_list'
     bl_label = 'Joints'
+    bl_order = 7
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):

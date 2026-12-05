@@ -37,6 +37,7 @@ class MMD_TOOLS_UL_Materials(UIList):
 class MMDMaterialSorter(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_material_sorter'
     bl_label = 'Material Sorter'
+    bl_order = 9
     bl_context = ''
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -57,6 +58,7 @@ class MMDMaterialSorter(_PanelBase, Panel):
         tb1 = tb.column(align=True)
         tb1.operator('mmd_tools.move_material_up', text='', icon='TRIA_UP')
         tb1.operator('mmd_tools.move_material_down', text='', icon='TRIA_DOWN')
+        tb1.operator('mmd_tools.sort_materials', text='', icon='SORTALPHA')
 
 class MMD_TOOLS_UL_ModelMeshes(UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
@@ -95,6 +97,7 @@ class MMD_TOOLS_UL_ModelMeshes(UIList):
 class MMDMeshSorter(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_meshes_sorter'
     bl_label = 'Meshes Sorter'
+    bl_order = 8
     bl_context = ''
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -301,6 +304,7 @@ class MMDBoneOrderMenu(bpy.types.Menu):
 class MMDBoneOrder(_PanelBase, Panel):
     bl_idname = 'OBJECT_PT_mmd_tools_bone_order'
     bl_label = 'Bone Order'
+    bl_order = 5
     bl_context = ''
     bl_options = {'DEFAULT_CLOSED'}
 

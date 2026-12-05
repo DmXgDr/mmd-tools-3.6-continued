@@ -4,6 +4,8 @@
 
 ## 高版本移植及参考
 
+简体中文界面先沿用[原版 v2.10.3 的译表](https://github.com/MMD-Blender/blender_mmd_tools/blob/v2.10.3/mmd_tools/m17n.py)。原版缺少的文字按 Blender 5.2 所用的 [v4.5.14 简体中文译表](https://github.com/MMD-Blender/blender_mmd_tools/blob/v4.5.14/locales/zh_HANS.po)补齐，续更版新增操作及两版均缺少的提示另行翻译。
+
 | 功能 | 上游依据 | 本版实现与边界 |
 | --- | --- | --- |
 | 默认操作预设 | [默认预设提交](https://github.com/MMD-Blender/blender_mmd_tools/commit/09444e24840dc51c0fb12a08ba1fa8891967bbdd)、[偏好设置提交](https://github.com/MMD-Blender/blender_mmd_tools/commit/b93b75e6d141fc26a0d3275953e3a9865ef63fa9)、[预设解析改进](https://github.com/MMD-Blender/blender_mmd_tools/commit/d39ad1604c47a6798565f27dad7368c8d7ed6af1)、[v4.5.14 fileio.py](https://github.com/MMD-Blender/blender_mmd_tools/blob/v4.5.14/mmd_tools/operators/fileio.py) | `operators/fileio.py`、`preferences.py`；`preset_store.py` 的名称持久化、内容备份和迁移隔离是本版扩展 |

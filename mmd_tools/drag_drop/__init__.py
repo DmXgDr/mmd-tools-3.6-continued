@@ -109,6 +109,14 @@ def group_jobs(paths, route):
     return [(key[0], files, route) for key, files in batches]
 
 
+def vmd_drop_jobs(context, paths, route):
+    from ..operators import vmd_profiles
+    # Validate the entire drop before opening one dialog or touching animation.
+    for path in paths:
+        vmd_profiles.file_sections(path, strict=True)
+    return [('import_vmd', paths, route)]
+
+
 def file_browser_open():
     return any(a.type == 'FILE_BROWSER' for w in bpy.context.window_manager.windows
                for a in w.screen.areas)
@@ -153,8 +161,14 @@ def tick():
                 _status = '目标窗口或视图已关闭'
                 return 0.25
             with bpy.context.temp_override(**override):
-                # The upstream importer only requires a selection for VMD/VPD.
-                # No object normalization, content detection or target picker.
+                if name == 'import_vmd':
+                    batches = vmd_drop_jobs(bpy.context, paths, route)
+                    (name, paths, route), *remaining = batches
+                    _jobs.extendleft(reversed(remaining))
+                if name is None:
+                    _status = '所选对象无法接收此 VMD：' + os.path.basename(paths[0])
+                    show_error(_status)
+                    return .25
                 op = native_operator(name)
                 if not op.poll():
                     _status = '原导入器当前不可用；VMD/VPD 请先选中接收对象'
@@ -198,8 +212,8 @@ def setting_keys(name):
             yield prop.identifier
 
 
-def restore_settings(instance, name):
-    saved = _session_settings.get(name, {})
+def restore_settings(instance, name, slot=None):
+    saved = _session_settings.get(slot or name, {})
     for key in setting_keys(name):
         # Explicit arguments and preset values take precedence over history.
         if key in saved and not instance.properties.is_property_set(key):
@@ -210,9 +224,9 @@ def restore_settings(instance, name):
                 pass
 
 
-def remember_settings(instance, name):
+def remember_settings(instance, name, slot=None):
     args = property_arguments(instance, native_operator(name))
-    _session_settings[name] = {key: args[key] for key in setting_keys(name) if key in args}
+    _session_settings[slot or name] = {key: args[key] for key in setting_keys(name) if key in args}
 
 
 def build_import_class(original, name):
@@ -223,7 +237,30 @@ def build_import_class(original, name):
     annotations['directory'] = StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
     annotations['filepath'] = StringProperty(subtype='FILE_PATH', options={'HIDDEN', 'SKIP_SAVE'})
     from ..operators.fileio import PreferencesMixin
-    preset_property = {"import_model": "default_pmx_import_preset", "import_vmd": "default_vmd_import_preset", "import_vpd": "default_vpd_import_preset"}[name]
+    from ..operators import vmd_profiles
+    preset_properties = {op: vmd_profiles.PREFERENCES[mode] for mode, op in vmd_profiles.OPERATORS.items()}
+    preset_properties.update(import_model='default_pmx_import_preset', import_vpd='default_vpd_import_preset')
+    preset_property = preset_properties[name]
+    is_vmd = name in vmd_profiles.OPERATORS.values()
+    if is_vmd:
+        from ..preferences import get_preset_items_for_operator
+        from ..operators.fileio import apply_operator_preset
+        def preset_items(_self, _context):
+            slot = 'mmd_tools.import_vmd@60' if name == 'import_vmd' and vmd_profiles.preferred_fps(_context) == 60 else None
+            return [('__CURRENT__', '当前导入设置', '')] + get_preset_items_for_operator('mmd_tools.' + name, slot)
+        def select_preset(self, context):
+            if self.drop_preset == '__CURRENT__':
+                return
+            if self.drop_preset != '__DEFAULT__':
+                slot = 'mmd_tools.import_vmd@60' if name == 'import_vmd' and vmd_profiles.preferred_fps(context) == 60 else None
+                apply_operator_preset(self, self.drop_preset, slot)
+            else:
+                for key in setting_keys(name):
+                    self.properties.property_unset(key)
+                self.convert_to_60fps = vmd_profiles.preferred_fps(context) == 60
+                self.timeline_rate_explicit = False
+        annotations['drop_preset'] = bpy.props.EnumProperty(name='导入预设', items=preset_items,
+                update=select_preset, options={'SKIP_SAVE', 'HIDDEN'})
     original_draw = getattr(original, 'draw', None)
 
     @classmethod
@@ -237,10 +274,16 @@ def build_import_class(original, name):
         global _busy
         _busy = True
         try:
-            explicit = self.convert_to_60fps if name == 'import_vmd' and self.properties.is_property_set('convert_to_60fps') else None
-            restore_settings(self, name)
-            self.load_preferences_on_invoke(context, preset_property)
-            if name == 'import_vmd':
+            explicit = self.convert_to_60fps if is_vmd and self.properties.is_property_set('convert_to_60fps') else None
+            preset = vmd_profiles.default_preset(self, context) if is_vmd else preset_property
+            if is_vmd:
+                self.load_preferences_on_invoke(context, preset)
+                self._vmd_session_slot = (name, self.__class__._preferences_signature)
+                restore_settings(self, name, self._vmd_session_slot)
+            else:
+                restore_settings(self, name)
+                self.load_preferences_on_invoke(context, preset)
+            if is_vmd:
                 from ..operators.fileio import initialize_vmd_timing
                 initialize_vmd_timing(self, context, explicit)
             if self.properties.is_property_set('filepath'):
@@ -260,6 +303,8 @@ def build_import_class(original, name):
             self.layout.label(text='导入 %d 个文件' % len(self.files), icon='IMPORT')
         else:
             self.layout.label(text=os.path.basename(self.filepath), icon='IMPORT')
+        if is_vmd and len(preset_items(self, context)) > 2:
+            self.layout.prop(self, 'drop_preset', text='选用预设')
         if original_draw:
             original_draw(self, context)
         else:
@@ -273,7 +318,7 @@ def build_import_class(original, name):
             op = native_operator(name)
             result = op('EXEC_DEFAULT', False, **property_arguments(self, op))
             if 'FINISHED' in result:
-                remember_settings(self, name)
+                remember_settings(self, name, getattr(self, '_vmd_session_slot', None))
             _status = ('已导入：' if 'FINISHED' in result else '导入已取消：') + os.path.basename(self.filepath)
             return result
         except Exception as exc:
@@ -293,7 +338,7 @@ def build_import_class(original, name):
     return type('MMD_TOOLS_DROP_OT_' + name, (bpy.types.Operator, ImportHelper, PreferencesMixin), {
         '__module__': __name__, '__annotations__': annotations,
         'bl_idname': 'mmd_tools_drop.' + name, 'bl_label': original.bl_label,
-        'bl_description': original.bl_description, 'bl_options': {'REGISTER', 'UNDO', 'PRESET'},
+        'bl_description': original.bl_description, 'bl_options': {'REGISTER', 'UNDO', 'PRESET', 'INTERNAL'},
         'filename_ext': original.filename_ext, 'poll': poll, 'invoke': invoke,
         'draw': draw, 'execute': execute, 'cancel': cancel,
     })
@@ -302,6 +347,7 @@ def build_import_class(original, name):
 class MMD_TOOLS_DROP_OT_Clear(bpy.types.Operator):
     bl_idname = 'mmd_tools_drop.clear'
     bl_label = '清空剩余队列'
+    bl_description = '清空拖放列表里还没处理的文件，保留已经导入的内容。'
 
     def execute(self, context):
         _incoming.clear()
@@ -348,7 +394,9 @@ def register():
     except (ImportError, AttributeError, KeyError) as exc:
         raise RuntimeError('请先启用兼容 Blender 3.6 的 MMD Tools 2.x') from exc
     classes = [build_import_class(original, name) for original, name in (
-        (fileio.ImportPmx, 'import_model'), (fileio.ImportVmd, 'import_vmd'), (fileio.ImportVpd, 'import_vpd'))]
+        (fileio.ImportPmx, 'import_model'), (fileio.ImportVmd, 'import_vmd'),
+        (fileio.ImportVmdMorph, 'import_vmd_morph'), (fileio.ImportVmdCamera, 'import_vmd_camera'),
+        (fileio.ImportVpd, 'import_vpd'))]
     classes += [MMD_TOOLS_DROP_OT_Clear]
     try:
         for cls in classes:

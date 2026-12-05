@@ -170,9 +170,9 @@ def _getVisibilityOfMMDRigArmature(prop):
 
 
 def _setActiveRigidbodyObject(prop, v):
-    obj = SceneOp(bpy.context).id_objects[v]
-    if mmd_model.isRigidBodyObject(obj):
-        utils.selectAObject(obj)
+    objects = SceneOp(bpy.context).id_objects
+    if 0 <= v < len(objects) and mmd_model.isRigidBodyObject(objects[v]):
+        utils.selectAObject(objects[v])
     prop['active_rigidbody_object_index'] = v
 
 
@@ -185,9 +185,9 @@ def _getActiveRigidbodyObject(prop):
 
 
 def _setActiveJointObject(prop, v):
-    obj = SceneOp(bpy.context).id_objects[v]
-    if mmd_model.isJointObject(obj):
-        utils.selectAObject(obj)
+    objects = SceneOp(bpy.context).id_objects
+    if 0 <= v < len(objects) and mmd_model.isJointObject(objects[v]):
+        utils.selectAObject(objects[v])
     prop['active_joint_object_index'] = v
 
 
@@ -212,9 +212,11 @@ def _getActiveMorph(prop):
 
 
 def _setActiveMeshObject(prop, v):
-    obj = SceneOp(bpy.context).id_objects[v]
-    if obj.type == 'MESH' and obj.mmd_type == 'NONE':
-        utils.selectAObject(obj)
+    objects = SceneOp(bpy.context).id_objects
+    if 0 <= v < len(objects):
+        obj = objects[v]
+        if obj.type == 'MESH' and obj.mmd_type == 'NONE':
+            utils.selectAObject(obj)
     prop['active_mesh_index'] = v
 
 
@@ -289,7 +291,29 @@ class MMDDisplayItemFrame(bpy.types.PropertyGroup):
     )
 
 
+def _set_bridge_preroll(root, value):
+    # Older bridge previews shared this value with local physics. Preserve
+    # that legacy value before the first independent bridge edit in 3.1.
+    if 'physics932_preroll_frames' not in root:
+        root['physics932_preroll_frames'] = root.get('bridge_preroll', 120)
+    root['bridge_preroll'] = value
+
+
 class MMDRoot(bpy.types.PropertyGroup):
+    bridge_model: bpy.props.StringProperty(name='原模型', subtype='FILE_PATH',
+        description='后台 MMD 读取的 PMX / PMD 文件')
+    bridge_motion: bpy.props.StringProperty(name='原动作', subtype='FILE_PATH',
+        description='后台 MMD 读取的 VMD 文件')
+    # Blender stores enum numbers in .blend files. Existing 30/60 choices use 0/1.
+    bridge_rate: bpy.props.EnumProperty(
+        name='物理采样率',
+        items=[('AUTO', '自动（跟随动作时间轴）', '动作时间轴选 30 fps 时桥烘 30 fps，选 60 fps 时桥烘 60 fps', 2),
+               ('30', '固定 30 fps', '每秒烘焙 30 次，60 fps 播放时由 Blender 插值', 0),
+               ('60', '固定 60 fps', '每秒烘焙 60 次，保留半个 MMD 帧之间的物理运动', 1)],
+        default='AUTO')
+    bridge_input_rate: bpy.props.EnumProperty(name='原 VMD 帧率', items=[('30','30 fps','标准 MMD 动作'),('60','60 fps','按 60 fps 采样的 VMD')], default='30')
+    bridge_tail: bpy.props.IntProperty(name='尾部补帧', default=30, min=0, max=10000,
+        description='在 MMD 动作末帧后继续模拟的帧数（30 fps）')
     """ MMDモデルデータ
 
      モデルルート用に作成されたEmtpyオブジェクトで使用します
@@ -401,6 +425,46 @@ class MMDRoot(bpy.types.PropertyGroup):
         update=_toggleUsePropertyDriver,
         default=False,
     )
+
+    physics932_original: bpy.props.PointerProperty(name='Original Action', type=bpy.types.Action)
+    physics932_result: bpy.props.PointerProperty(name='Baked Action', type=bpy.types.Action)
+    physics932_use_history: bpy.props.BoolProperty(
+        name='从动作开头推演', default=True,
+        description='从骨架或父级动画的首帧推进物理，只输出所选片段；关闭可从片段起始姿势快速试算',
+    )
+    physics932_stabilize_joints: bpy.props.BoolProperty(
+        name='防止饰带关节过度拉伸', default=True,
+        description='悬挂的物理链严重拉开时，收回锁定位移关节上超出的距离，保留摆动与旋转',
+    )
+    bridge_preroll: bpy.props.IntProperty(name='首姿预热', default=120, min=0, max=900,
+        get=lambda self: self.get('bridge_preroll', 120), set=_set_bridge_preroll,
+        description='以 30 fps 计。默认先用 3 秒从模型静止姿势进入动作首姿，再用 1 秒让物理稳定。填 0 关闭预热')
+    # Read old per-character ID properties until a local value is explicitly set.
+    physics932_preroll_frames: bpy.props.IntProperty(
+        name='首姿预热', default=120, min=0, max=900,
+        description='以 30 fps 计。默认先用 3 秒从模型静止姿势进入动作首姿，再用 1 秒让物理稳定。填 0 关闭预热',
+        get=lambda self: self.get('physics932_preroll_frames', self.get('bridge_preroll', 120)),
+        set=lambda self, value: self.__setitem__('physics932_preroll_frames', value),
+    )
+    physics932_use_rest_transition: bpy.props.BoolProperty(
+        name='从静止姿势进入动作',
+        description='在后台从模型静止姿势逐步过渡到动作首姿，让头发、裙摆和饰品跟随身体就位',
+        get=lambda self: self.get('physics932_use_rest_transition',
+                                  self.get('physics932_bridge_start', self.physics932_warmup_seconds == 0.0)),
+        set=lambda self, value: self.__setitem__('physics932_use_rest_transition', value),
+    )
+    # Old bridge-preview scripts may still use this RNA identifier.
+    physics932_bridge_start: bpy.props.BoolProperty(
+        name='本地首姿过渡（旧名称）', options={'HIDDEN'},
+        get=lambda self: self.physics932_use_rest_transition,
+        set=lambda self, value: setattr(self, 'physics932_use_rest_transition', value),
+    )
+    physics932_warmup_seconds: bpy.props.FloatProperty(
+        name='首帧预热（秒）',
+        description='保持起始姿势，让物理先运行这段时间；预览和烘焙共用，不移动动作时间',
+        default=0.0, min=0.0, soft_max=5.0, max=60.0, precision=2,
+    )
+    show_legacy_physics: bpy.props.BoolProperty(name='旧版物理', description='展开或收起 Blender 刚体物理的装配与解除按钮', default=False)
 
     is_built: bpy.props.BoolProperty(
         name='Is Built',

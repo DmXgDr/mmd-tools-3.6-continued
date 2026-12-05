@@ -98,6 +98,7 @@ class MMDTexturePanel(Panel):
             if tex.type == 'IMAGE' and tex.image:
                 r.prop(tex.image, 'filepath', text='')
                 r.operator('mmd_tools.material_remove_texture', text='', icon='PANEL_CLOSE')
+                col.prop(mmd_material, 'texture_rel_path')
             else:
                 r.operator('mmd_tools.material_remove_texture', text='Remove', icon='PANEL_CLOSE')
                 r.label(icon='ERROR')
@@ -112,6 +113,7 @@ class MMDTexturePanel(Panel):
             if tex.type == 'IMAGE' and tex.image:
                 r.prop(tex.image, 'filepath', text='')
                 r.operator('mmd_tools.material_remove_sphere_texture', text='', icon='PANEL_CLOSE')
+                col.prop(mmd_material, 'sphere_texture_rel_path')
             else:
                 r.operator('mmd_tools.material_remove_sphere_texture', text='Remove', icon='PANEL_CLOSE')
                 r.label(icon='ERROR')
@@ -128,4 +130,6 @@ class MMDTexturePanel(Panel):
         r = col.row()
         r.active = not mmd_material.is_shared_toon_texture
         r.prop(mmd_material, 'toon_texture')
+        if not mmd_material.is_shared_toon_texture:
+            col.prop(mmd_material, 'toon_texture_rel_path')
 

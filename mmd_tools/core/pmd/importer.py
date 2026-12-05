@@ -6,18 +6,31 @@ import re
 import copy
 import logging
 
-import mathutils
+from ctypes import c_float
+from math import radians, sqrt
 
-import mmd_tools.core.pmx.importer as import_pmx
-import mmd_tools.core.pmd as pmd
-import mmd_tools.core.pmx as pmx
+from .. import pmd, pmx
 
-from math import radians
+try:
+    from mathutils import Vector
+except ImportError:  # The standalone bridge worker uses Blender's bundled Python.
+    Vector = None
+
+
+def _fixed_axis(head, tail):
+    # Match mathutils.Vector subtraction and normalize_vn on PMD float32s.
+    delta = [c_float(b - a).value for a, b in zip(head, tail)]
+    length_squared = sum(v*v for v in reversed(delta))
+    if not length_squared > 1e-35:
+        return [0.0, 0.0, 0.0]
+    scale = c_float(1.0 / c_float(sqrt(length_squared)).value).value
+    return [c_float(v * scale).value for v in delta]
 
 class PMDImporter:
     def execute(self, **args):
+        from ..pmx.importer import PMXImporter
         args['pmx'] = import_pmd_to_pmx(args['filepath'])
-        importer = import_pmx.PMXImporter()
+        importer = PMXImporter()
         importer.execute(**args)
 
 def import_pmd_to_pmx(filepath):
@@ -125,11 +138,7 @@ def import_pmd_to_pmx(filepath):
             pmx_bone.isMovable = False
         elif bone.type == 8:
             pmx_bone.isMovable = False
-            tail_loc = mathutils.Vector(pmd_model.bones[bone.tail_bone].position)
-            loc = mathutils.Vector(bone.position)
-            vec = tail_loc - loc
-            vec.normalize()
-            pmx_bone.axis=list(vec)
+            pmx_bone.axis = _fixed_axis(bone.position, pmd_model.bones[bone.tail_bone].position)
         elif bone.type == 9:
             pmx_bone.visible = False
             pmx_bone.isMovable = False
@@ -316,7 +325,11 @@ def import_pmd_to_pmx(filepath):
             t = 0
         else:
             t = rigid.bone
-        pmx_rigid.location = mathutils.Vector(pmx_model.bones[t].location) + mathutils.Vector(rigid.location)
+        bone_location = pmx_model.bones[t].location
+        if Vector is not None:
+            pmx_rigid.location = Vector(bone_location) + Vector(rigid.location)
+        else:
+            pmx_rigid.location = [c_float(a + b).value for a, b in zip(bone_location, rigid.location)]
         pmx_rigid.rotation = rigid.rotation
 
         pmx_rigid.mass = rigid.mass

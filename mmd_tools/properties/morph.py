@@ -14,6 +14,10 @@ def _get_name(prop):
 
 
 def _set_name(prop, value):
+    rename_morph(prop, value)
+
+
+def rename_morph(prop, value, rename_slider=True):
     mmd_root = prop.id_data.mmd_root
     #morph_type = mmd_root.active_morph_type
     morph_type = '%s_morphs' % prop.bl_rna.identifier[:-5].lower()
@@ -60,7 +64,7 @@ def _set_name(prop, value):
                 item.name = value
                 break
 
-        obj = FnModel(prop.id_data).morph_slider.placeholder()
+        obj = FnModel(prop.id_data).morph_slider.placeholder() if rename_slider else None
         if obj and value not in obj.data.shape_keys.key_blocks:
             kb = obj.data.shape_keys.key_blocks.get(prop_name, None)
             if kb:

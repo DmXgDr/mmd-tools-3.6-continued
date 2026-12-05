@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 from typing import Set
 import bpy
 from bpy.types import Operator
@@ -80,7 +81,7 @@ class BindSDEF(Operator):
 
         param = ((None, False, True)[int(self.mode)], self.use_skip, self.use_scale)
         count = sum(FnSDEF.bind(i, *param) for i in target_meshes)
-        self.report({'INFO'}, 'Binded %d of %d selected mesh(es)'%(count, len(target_meshes)))
+        self.report({'INFO'}, iface_('Binded %d of %d selected mesh(es)')%(count, len(target_meshes)))
         return {'FINISHED'}
 
 class UnbindSDEF(Operator):

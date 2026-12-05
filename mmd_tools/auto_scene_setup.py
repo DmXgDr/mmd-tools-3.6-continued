@@ -48,6 +48,10 @@ def setupFrameRanges(end_only=True, skip_unused=True):
     """Compatibility arguments retained; both UI entry points update only end."""
     scene = bpy.context.scene
     end = max((frame for owner in _scene_animation_owners(scene) for frame in _animation_ends(owner)), default=scene.frame_start)
+    set_scene_end(scene, end)
+
+
+def set_scene_end(scene, end):
     scene.frame_end = max(scene.frame_start, math.ceil(end))
     if scene.rigidbody_world:
         cache = scene.rigidbody_world.point_cache
@@ -58,9 +62,13 @@ def setupLighting():
     bpy.context.scene.world.light_settings.use_environment_light = True
     bpy.context.scene.world.light_settings.use_indirect_light = True
 
-def setupFps(preserve_60=True):
-    render = bpy.context.scene.render
-    if math.isclose(render.fps / render.fps_base, 60.0, rel_tol=1e-6):
+def is_60_fps(scene):
+    return math.isclose(scene.render.fps / scene.render.fps_base, 60.0, rel_tol=1e-6)
+
+
+def setupFps(preserve_60=True, *, convert_to_60fps=False):
+    scene = bpy.context.scene
+    if not convert_to_60fps and preserve_60 and is_60_fps(scene):
         return
-    bpy.context.scene.render.fps = 30
-    bpy.context.scene.render.fps_base = 1
+    scene.render.fps = 60 if convert_to_60fps else 30
+    scene.render.fps_base = 1

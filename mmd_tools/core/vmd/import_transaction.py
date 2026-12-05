@@ -72,7 +72,7 @@ def _restore_drivers(owner, drivers):
 
 
 class ImportTransaction:
-    def __init__(self, context):
+    def __init__(self, context, targets=None, *, include_armatures=True):
         self.context = context
         self.scene = context.scene
         self.frame = (self.scene.frame_current, self.scene.frame_subframe)
@@ -83,14 +83,16 @@ class ImportTransaction:
         self.active = context.view_layer.objects.active
         self.mode = context.object.mode if context.object else 'OBJECT'
         self.original_ids = {name: set(getattr(bpy.data, name)) for name in ('objects', 'actions', 'meshes', 'cameras', 'lights')}
-        objects = set(self.selected)
-        for obj in self.selected:
+        objects = set(self.selected if targets is None else targets)
+        for obj in tuple(objects):
             if obj.mmd_type == 'ROOT':
                 rig = Model(obj)
                 objects.update(rig.meshes())
                 # Reading the morph accessor may create a basis shape key.
                 placeholder = next((o for o in obj.children if o.mmd_type == 'PLACEHOLDER' and o.type == 'MESH'), None)
-                objects.update((rig.armature(), placeholder))
+                objects.add(placeholder)
+                if include_armatures:
+                    objects.add(rig.armature())
             if obj.type in {'CAMERA', 'LIGHT'}:
                 objects.add(obj.parent)
             if obj.mmd_type in {'CAMERA', 'LIGHT'}:
@@ -98,6 +100,9 @@ class ImportTransaction:
         objects.discard(None)
         self.objects, self.poses, self.keys, self.animations, self.camera_data = {}, {}, {}, {}, {}
         self.mesh_keys = {}
+        self.auto_bounds = {}
+        self.ik_drivers = set()
+        self.ik_influences = {}
         self.pending_strips, self.retired_actions = [], set()
         self.pending_empty_tracks = []
         self.camera_properties = {o: _values(o.mmd_camera) for o in objects if o.mmd_type == "CAMERA"}
@@ -110,11 +115,16 @@ class ImportTransaction:
             self.objects[obj] = (values, obj.data, obj.hide_get(), set(obj.constraints), obj.mmd_root.show_meshes if obj.mmd_type == 'ROOT' else None)
             self.capture_animation(obj, drivers=obj.type == 'CAMERA')
             if obj.type == 'ARMATURE':
+                from mmd_tools.properties.bone import ik_control_constraints
+                for constraints in ik_control_constraints(obj).values():
+                    self.ik_influences.update((c, c.influence) for c in constraints)
                 self.poses[obj] = [(bone.name, _values(bone, ('name', 'matrix', 'matrix_basis', 'custom_shape', 'custom_shape_transform', 'bone_group')), _custom_values(bone)) for bone in obj.pose.bones]
             keys = getattr(obj.data, 'shape_keys', None)
             if obj.type == 'MESH':
                 self.mesh_keys[obj] = keys
             if keys and keys not in self.keys:
+                self.auto_bounds[keys] = {tag: keys[tag].to_dict() for tag in
+                    ('_mmd_vmd_auto_slider_min', '_mmd_vmd_auto_slider_max') if tag in keys}
                 self.keys[keys] = [(k, k.value, k.slider_min, k.slider_max) for k in keys.key_blocks]
                 self.capture_animation(keys)
             if obj.type in {'CAMERA', 'LIGHT'}:
@@ -154,6 +164,8 @@ class ImportTransaction:
         auto_key = settings.use_keyframe_insert_auto
         settings.use_keyframe_insert_auto = False
         try:
+            for constraint in self.ik_drivers:
+                constraint.driver_remove('influence')
             for obj, (values, data, hidden, constraints, show_meshes) in self.objects.items():
                 if obj.data != data:
                     obj.data = data
@@ -214,6 +226,14 @@ class ImportTransaction:
             for values in self.keys.values():
                 for key, value, minimum, maximum in values:
                     key.slider_min, key.slider_max, key.value = minimum, maximum, value
+            for keys, saved in self.auto_bounds.items():
+                for tag in ('_mmd_vmd_auto_slider_min', '_mmd_vmd_auto_slider_max'):
+                    if tag in saved:
+                        keys[tag] = saved[tag]
+                    elif tag in keys:
+                        del keys[tag]
+            for constraint, influence in self.ik_influences.items():
+                constraint.influence = influence
             for obj in self.context.selected_objects:
                 obj.select_set(False)
             for obj in self.selected:

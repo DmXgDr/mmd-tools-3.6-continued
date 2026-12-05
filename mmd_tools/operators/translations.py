@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from bpy.app.translations import pgettext_iface as iface_
 from typing import TYPE_CHECKING
 
 import bpy
@@ -72,7 +73,7 @@ class TranslateMMDModel(bpy.types.Operator):
         try:
             self.__translator = DictionaryEnum.get_translator(self.dictionary)
         except Exception as e:
-            self.report({'ERROR'}, 'Failed to load dictionary: %s' % e)
+            self.report({'ERROR'}, iface_('Failed to load dictionary: %s') % e)
             return {'CANCELLED'}
 
         obj = context.active_object
@@ -89,7 +90,7 @@ class TranslateMMDModel(bpy.types.Operator):
         translator = self.__translator
         txt = translator.save_fails()
         if translator.fails:
-            self.report({'WARNING'}, "Failed to translate %d names, see '%s' in text editor" % (len(translator.fails), txt.name))
+            self.report({'WARNING'}, iface_("Failed to translate %d names, see '%s' in text editor") % (len(translator.fails), txt.name))
         return {'FINISHED'}
 
     def translate(self, name_j, name_e):
@@ -193,11 +194,12 @@ class MMD_TOOLS_UL_MMDTranslationElementIndex(bpy.types.UIList):
 class RestoreMMDDataReferenceOperator(bpy.types.Operator):
     bl_idname = 'mmd_tools.restore_mmd_translation_element_name'
     bl_label = 'Restore this Name'
+    bl_description = '撤销翻译窗口中对这一项名称的编辑，恢复原名称。'
     bl_options = {'INTERNAL'}
 
-    index: bpy.props.IntProperty()
-    prop_name: bpy.props.StringProperty()
-    restore_value: bpy.props.StringProperty()
+    index: bpy.props.IntProperty(name='Index')
+    prop_name: bpy.props.StringProperty(name='Property Name')
+    restore_value: bpy.props.StringProperty(name='Original Value')
 
     def execute(self, context: bpy.types.Context):
         root_object = FnModel.find_root(context.object)
@@ -211,6 +213,7 @@ class RestoreMMDDataReferenceOperator(bpy.types.Operator):
 class GlobalTranslationPopup(bpy.types.Operator):
     bl_idname = 'mmd_tools.global_translation_popup'
     bl_label = 'Global Translation Popup'
+    bl_description = '打开当前模型的名称翻译窗口，可筛选、编辑和批量翻译名称。'
     bl_options = {'INTERNAL', 'UNDO'}
 
     @classmethod
@@ -283,26 +286,61 @@ class GlobalTranslationPopup(bpy.types.Operator):
 
         mmd_translation: 'MMDTranslation' = root_object.mmd_root.translation
         self._mmd_translation = mmd_translation
-        FnTranslations.clear_data(mmd_translation)
-        FnTranslations.collect_data(mmd_translation)
-        FnTranslations.update_query(mmd_translation)
+        try:
+            FnTranslations.clear_data(mmd_translation)
+            FnTranslations.collect_data(mmd_translation)
+            FnTranslations.update_query(mmd_translation)
+            result = context.window_manager.invoke_props_dialog(self, width=800)
+            if 'CANCELLED' in result:
+                self.cancel(context)
+            return result
+        except Exception:
+            self.cancel(context)
+            raise
 
-        return context.window_manager.invoke_props_dialog(self, width=800)
+    def cancel(self, context):
+        data = getattr(self, '_mmd_translation', None)
+        if data is not None:
+            try:
+                FnTranslations.clear_data(data)
+            except ReferenceError:
+                pass
+            self._mmd_translation = None
 
     def execute(self, context):
-        root_object = FnModel.find_root(context.object)
-        if root_object is None:
+        data = getattr(self, '_mmd_translation', None)
+        root = data.id_data if data is not None else FnModel.find_root(context.object)
+        if root is None:
             return {'CANCELLED'}
+        try:
+            FnTranslations.apply_translations(root)
+            return {'FINISHED'}
+        finally:
+            FnTranslations.clear_data(root.mmd_root.translation)
+            self._mmd_translation = None
 
-        FnTranslations.apply_translations(root_object)
-        FnTranslations.clear_data(root_object.mmd_root.translation)
 
+class ClearTranslationCache(bpy.types.Operator):
+    bl_idname = 'mmd_tools.clear_translation_cache'
+    bl_label = '清理此模型的遗留翻译缓存'
+    bl_description = '释放翻译窗口留下的条目与对象引用，保留模型上的译名'
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        root = FnModel.find_root(context.object)
+        if not root:
+            return {'CANCELLED'}
+        translation = root.mmd_root.translation
+        count = len(translation.translation_elements)
+        FnTranslations.clear_data(translation)
+        self.report({'INFO'}, '已释放 %d 个临时翻译条目' % count)
         return {'FINISHED'}
 
 
 class ExecuteTranslationBatchOperator(bpy.types.Operator):
     bl_idname = 'mmd_tools.execute_translation_batch'
     bl_label = 'Execute Translation Batch'
+    bl_description = '按窗口中的批处理规则修改名称。处理失败的项目会写入 Blender 文本编辑器。'
     bl_options = {'INTERNAL'}
 
     def execute(self, context: bpy.types.Context):
@@ -312,6 +350,6 @@ class ExecuteTranslationBatchOperator(bpy.types.Operator):
 
         fails, text = FnTranslations.execute_translation_batch(root)
         if fails:
-            self.report({'WARNING'}, "Failed to translate %d names, see '%s' in text editor" % (len(fails), text.name))
+            self.report({'WARNING'}, iface_("Failed to translate %d names, see '%s' in text editor") % (len(fails), text.name))
 
         return {'FINISHED'}

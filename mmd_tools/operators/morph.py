@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+from bpy.app.translations import pgettext_iface as iface_
 import bpy
 import mmd_tools.core.model as mmd_model
 from bpy.types import Operator
@@ -151,6 +152,7 @@ class CopyMorph(Operator):
 class OverwriteBoneMorphsFromPoseLibrary(Operator):
     bl_idname = 'mmd_tools.morph_overwrite_from_active_pose_library'
     bl_label = 'Overwrite Bone Morphs from active Pose Library'
+    bl_description = '用当前姿态库里的姿态覆盖模型的骨骼表情。'
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     @classmethod
@@ -286,14 +288,14 @@ class ApplyMaterialOffset(Operator):
 
         meshObj = rig.findMesh(mat_data.related_mesh)
         if meshObj is None:
-            self.report({ 'ERROR' }, "The model mesh can't be found")
+            self.report({ 'ERROR' }, iface_("The model mesh can't be found"))
             return { 'CANCELLED' }
         try:
             work_mat_name = mat_data.material + '_temp'
             work_mat, base_mat = FnMaterial.swap_materials(meshObj, work_mat_name,
                                                            mat_data.material)
         except MaterialNotFoundError:
-            self.report({ 'ERROR' }, "Material not found")
+            self.report({ 'ERROR' }, iface_("Material not found"))
             return { 'CANCELLED' }
 
         base_mmd_mat = base_mat.mmd_material
@@ -314,7 +316,7 @@ class ApplyMaterialOffset(Operator):
             except DivisionError:
                 mat_data.offset_type = "ADD" # If there is any 0 division we automatically switch it to type ADD
             except ValueError:
-                self.report({ 'ERROR' }, 'An unexpected error happened')
+                self.report({ 'ERROR' }, iface_('An unexpected error happened'))
                 # We should stop on our tracks and re-raise the exception
                 raise
 
@@ -348,17 +350,17 @@ class CreateWorkMaterial(Operator):
 
         meshObj = rig.findMesh(mat_data.related_mesh)
         if meshObj is None:
-            self.report({ 'ERROR' }, "The model mesh can't be found")
+            self.report({ 'ERROR' }, iface_("The model mesh can't be found"))
             return { 'CANCELLED' }
 
         base_mat = meshObj.data.materials.get(mat_data.material, None)
         if base_mat is None:
-            self.report({ 'ERROR' }, 'Material "%s" not found'%mat_data.material)
+            self.report({ 'ERROR' }, iface_('Material "%s" not found')%mat_data.material)
             return { 'CANCELLED' }
 
         work_mat_name = base_mat.name + '_temp'
         if work_mat_name in bpy.data.materials:
-            self.report({ 'ERROR' }, 'Temporary material "%s" is in use'%work_mat_name)
+            self.report({ 'ERROR' }, iface_('Temporary material "%s" is in use')%work_mat_name)
             return { 'CANCELLED' }
 
         work_mat = base_mat.copy()
@@ -415,7 +417,7 @@ class ClearTempMaterials(Operator):
                         FnMaterial.swap_materials(meshObj, m.name, base_mat_name)
                         return True
                     except MaterialNotFoundError:
-                        self.report({ 'WARNING' } ,'Base material for %s was not found'%m.name)
+                        self.report({ 'WARNING' } ,iface_('Base material for %s was not found')%m.name)
                 return False
             FnMaterial.clean_materials(meshObj, can_remove=__pre_remove)
         return { 'FINISHED' }
@@ -558,7 +560,7 @@ class ViewUVMorph(Operator):
         if len(meshes) == 1:
             obj = meshes[0]
         elif obj not in meshes:
-            self.report({'ERROR'}, 'Please select a mesh object')
+            self.report({'ERROR'}, iface_('Please select a mesh object'))
             return {'CANCELLED'}
         meshObj = obj
 
@@ -572,7 +574,7 @@ class ViewUVMorph(Operator):
 
             base_uv_layers = [l for l in mesh.uv_layers if not l.name.startswith('_')]
             if morph.uv_index >= len(base_uv_layers):
-                self.report({ 'ERROR' }, "Invalid uv index: %d"%morph.uv_index)
+                self.report({ 'ERROR' }, iface_("Invalid uv index: %d")%morph.uv_index)
                 return { 'CANCELLED' }
 
             uv_layer_name = base_uv_layers[morph.uv_index].name
@@ -582,7 +584,7 @@ class ViewUVMorph(Operator):
             uv_layer_name = uv_textures.active.name
             uv_tex = uv_textures.new(name='__uv.%s'%uv_layer_name)
             if uv_tex is None:
-                self.report({ 'ERROR' }, "Failed to create a temporary uv layer")
+                self.report({ 'ERROR' }, iface_("Failed to create a temporary uv layer"))
                 return { 'CANCELLED' }
 
             offsets = FnMorph.get_uv_morph_offset_map(meshObj, morph).items()
@@ -707,7 +709,7 @@ class ApplyUVMorph(Operator):
 
             base_uv_name = mesh.uv_layers.active.name[5:]
             if base_uv_name not in mesh.uv_layers:
-                self.report({'ERROR'}, ' * UV map "%s" not found'%base_uv_name)
+                self.report({'ERROR'}, iface_(' * UV map "%s" not found')%base_uv_name)
                 return {'CANCELLED'}
 
             base_uv_data = mesh.uv_layers[base_uv_name].data
@@ -819,5 +821,5 @@ class RegisterMorph(bpy.types.Operator):
                 s.keyframe_insert(data_path="value", frame=frame)
                 count += 1
 
-        self.report({"INFO"}, f"Registered {count} morphs.")
+        self.report({"INFO"}, iface_('Registered {count} morphs.').format(count=count))
         return {"FINISHED"}

@@ -2,11 +2,13 @@
 
 import logging
 import os
+import struct
 import time
 from typing import Union
 
 import bpy
 import math
+import numpy as np
 from mathutils import Vector, Quaternion
 
 from mmd_tools import utils
@@ -14,6 +16,170 @@ from mmd_tools.bpyutils import matmul
 from mmd_tools.core import vmd
 from mmd_tools.core.camera import MMDCamera
 from mmd_tools.core.lamp import MMDLamp
+
+
+def nla_frame_offset(scene, time_scale, nla_at=None):
+    """Map the action's first margin frame to the chosen NLA insertion frame."""
+    anchor = (scene.frame_current + scene.frame_subframe) * time_scale if nla_at is None else nla_at
+    return anchor - time_scale
+
+
+def _prepare_dense_handles(action, tracks, margin):
+    """Initialize new editable keys in one Blender operation when a timeline is available."""
+    if bpy.app.version[:2] != (3, 6):
+        return False
+    dense = [(curve, len(frames) + int(margin > 1)) for _, frames, _, curves, _ in tracks
+             if len(frames) >= 32 for curve in curves]
+    if sum(size for _, size in dense) < 65536:
+        return False
+    context = bpy.context
+    # A timeline displays channels belonging to the context scene. An Action
+    # or Graph Editor can be pinned to a different Action, so never use those.
+    def accepts_new_action(area):
+        if area.type != 'DOPESHEET_EDITOR' or area.ui_type != 'TIMELINE':
+            return False
+        filters = area.spaces.active.dopesheet
+        return not (filters.filter_text or filters.filter_collection or filters.show_only_errors)
+
+    timeline = next(((win, area) for win in context.window_manager.windows for area in win.screen.areas
+                     if accepts_new_action(area)), None)
+    if timeline is None:
+        return False
+    window, area = timeline
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+    if region is None:
+        return False
+    # Only the new, as-yet-unassigned Action is visible in this scene. The
+    # user's timeline, active object, editor settings and Actions stay intact.
+    scene = bpy.data.scenes.new('MMD VMD curve import')
+    owner = None
+    ready = False
+    try:
+        owner = bpy.data.objects.new('MMD VMD curve import', None)
+        scene.collection.objects.link(owner)
+        layer = scene.view_layers[0]
+        layer.objects.active = owner
+        owner.select_set(True, view_layer=layer)
+        owner.animation_data_create().action = action
+        for curve, size in dense:
+            curve.keyframe_points.add(size)
+        first = dense[0][0].keyframe_points[0]
+        left, right = first.handle_left_type, first.handle_right_type
+        # Blender 3.6's bpy.ops updates the active window's depsgraph before
+        # and after an operation. Apply the isolated context to the operator
+        # itself, leaving those window updates on their own scene/view layer.
+        override = dict(window=window, screen=window.screen, area=area, region=region,
+                        scene=scene, view_layer=layer, object=owner, active_object=owner)
+        if bpy.ops.action.handle_type.poll(override):
+            bpy.ops.action.handle_type(override, 'EXEC_DEFAULT', False, type='FREE')
+        # Timeline filters can hide entire channels. If any were skipped,
+        # rebuild from empty collections using the regular RNA writer.
+        for curve, size in dense:
+            keys = curve.keyframe_points
+            if len(keys) != size or keys[0].handle_right_type != 'FREE' or keys[-1].handle_left_type != 'FREE':
+                return False
+            keys[0].handle_left_type = left
+            keys[-1].handle_right_type = right
+            if margin > 1:
+                keys[0].handle_right_type = right
+                keys[1].handle_left_type = left
+        ready = True
+    except (RuntimeError, ValueError, TypeError):
+        logging.debug('Timeline unavailable for VMD curve initialization', exc_info=True)
+    finally:
+        if not ready:
+            for curve, _ in dense:
+                curve.keyframe_points.clear()
+        if owner is not None:
+            bpy.data.objects.remove(owner, do_unlink=True)
+        bpy.data.scenes.remove(scene)
+        # The isolated owner has no pose. Some editor filters resolve paths
+        # and flag its bone curves before the real armature receives them.
+        for curve in action.fcurves:
+            if not curve.is_valid:
+                curve.is_valid = True
+    return ready
+
+
+def _write_bone_channels(curves, samples, keyframes, default_values, indices, margin, time_scale=1,
+                         handles_ready=False):
+    """Bulk RNA writes for long tracks. Keep Blender's float32 key coordinates
+    and the scalar writer's double-precision arithmetic for interpolation."""
+    offset = int(margin > 1)
+    size = len(keyframes) + offset
+    values = np.empty((size, len(curves)), dtype=np.float32)
+    if offset:
+        values[0] = default_values
+    values[offset:] = [(*loc, *rot) for loc, rot in samples]
+    times = np.empty(size, dtype=np.float32)
+    if offset:
+        times[0] = 1
+    times[offset:] = [k.frame_number + margin for k in keyframes]
+    if time_scale != 1:
+        times *= time_scale
+    # Dense bridge tracks usually share one interpolation pattern. Broadcast
+    # that one row across the whole track; authored tracks can vary by key.
+    first_control = keyframes[1].interp
+    if all(key.interp is first_control for key in keyframes[1:]):
+        controls = np.asarray(first_control[::4], dtype=np.int8).reshape(1, 4, 4)
+    else:
+        controls = np.asarray([k.interp[::4] for k in keyframes[1:]], dtype=np.int8).reshape(-1, 4, 4)
+    co = np.empty((size, 2), dtype=np.float32)
+    co[:, 0] = times
+    interpolation_types = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items
+    linear_type = interpolation_types['LINEAR'].value
+    bezier_type = interpolation_types['BEZIER'].value
+    interpolations = np.empty(size, dtype=np.uint8)
+    start_t = times[offset:-1].astype(np.float64)
+    step_t = (times[offset+1:].astype(np.float64) - start_t) / 127.0
+    interpolations[0] = linear_type
+    # All rotation channels share the same interpolation values and handle times.
+    axis_timing = {}
+    for index in set(indices):
+        cp = controls[:, index // 16, :]
+        linear = (cp[:, 0] == cp[:, 1]) & (cp[:, 2] == cp[:, 3])
+        axis_timing[index] = (np.where(linear, linear_type, bezier_type),
+                              start_t + step_t * cp[:, 0], start_t + step_t * cp[:, 2],
+                              cp[:, 1], cp[:, 3])
+    for axis, curve in enumerate(curves):
+        points = curve.keyframe_points
+        if not handles_ready:
+            points.add(size)
+        co[:, 1] = values[:, axis]
+        points.foreach_set('co', co.ravel())
+        # Preserve Blender's defaults on the last key and on the margin segment.
+        modes, right_x, left_x, right_control, left_control = axis_timing[indices[axis]]
+        interpolations[offset:-1] = modes
+        interpolations[-1] = interpolation_types[points[-1].interpolation].value
+        points.foreach_set('interpolation', interpolations)
+        # Unlike interpolation, 3.6's bulk access to handle types does not
+        # invoke their setters. Use RNA setters to release the handles.
+        if not handles_ready:
+            iterator = iter(points)
+            if offset:
+                next(iterator)
+            previous = next(iterator)
+            for current in iterator:
+                previous.handle_right_type = 'FREE'
+                current.handle_left_type = 'FREE'
+                previous = current
+        start = values[offset:-1, axis].astype(np.float64)
+        step = (values[offset+1:, axis].astype(np.float64) - start) / 127.0
+        handles = np.empty_like(co)
+        # All interior handles are known. Read only the endpoints that Blender
+        # initialized, including the untouched side of an optional margin key.
+        handles[-1] = points[-1].handle_right
+        if offset:
+            handles[0] = points[0].handle_right
+        handles[offset:-1, 0] = right_x
+        handles[offset:-1, 1] = start + step * right_control
+        points.foreach_set('handle_right', handles.ravel())
+        handles[0] = points[0].handle_left
+        if offset:
+            handles[1] = points[1].handle_left
+        handles[offset+1:, 0] = left_x
+        handles[offset+1:, 1] = start + step * left_control
+        points.foreach_set('handle_left', handles.ravel())
 
 
 class _MirrorMapper:
@@ -84,12 +250,12 @@ class BoneConverter:
         self.convert_interpolation = _InterpolationHelper(self.__mat).convert
 
     def convert_location(self, location):
-        return matmul(self.__mat, Vector(location)) * self.__scale
+        return (self.__mat @ Vector(location)) * self.__scale
 
     def convert_rotation(self, rotation_xyzw):
-        rot = Quaternion()
-        rot.x, rot.y, rot.z, rot.w = rotation_xyzw
-        return Quaternion(matmul(self.__mat, rot.axis) * -1, rot.angle).normalized()
+        x, y, z, w = rotation_xyzw
+        axis, angle = Quaternion((w, x, y, z)).to_axis_angle()
+        return Quaternion(-(self.__mat @ axis), angle).normalized()
 
 class BoneConverterPoseMode:
     def __init__(self, pose_bone, scale, invert=False):
@@ -111,13 +277,13 @@ class BoneConverterPoseMode:
         self.convert_interpolation = _InterpolationHelper(self.__mat_loc).convert
 
     def _convert_location(self, location):
-        return self.__offset + matmul(self.__mat_loc, Vector(location)) * self.__scale
+        return self.__offset + (self.__mat_loc @ Vector(location)) * self.__scale
 
     def _convert_rotation(self, rotation_xyzw):
-        rot = Quaternion()
-        rot.x, rot.y, rot.z, rot.w = rotation_xyzw
-        rot = Quaternion(matmul(self.__mat, rot.axis) * -1, rot.angle)
-        return matmul(self.__mat_rot, rot.to_matrix()).to_quaternion()
+        x, y, z, w = rotation_xyzw
+        axis, angle = Quaternion((w, x, y, z)).to_axis_angle()
+        rot = Quaternion(-(self.__mat @ axis), angle)
+        return (self.__mat_rot @ rot.to_matrix()).to_quaternion()
 
     def _convert_location_inverted(self, location):
         return matmul(self.__mat_loc, Vector(location) - self.__offset) * self.__scale
@@ -261,16 +427,38 @@ class VMDImporter:
             convert_mmd_camera=True, convert_mmd_lamp=True, frame_margin=5, use_mirror=False, use_NLA=False,
             convert_to_60fps=False, repair_camera_cuts=False,
             repair_bone_cuts=False, repair_morph_cuts=False,
-            bone_cut_targets=None, morph_cut_targets=None):
+            bone_cut_targets=None, morph_cut_targets=None, morph_blocked=None, source_rate=30, frame_origin=None, nla_at=None,
+            cut_source_path=None, cut_source_rate=30, match_only=False, sections=None):
         self.__vmdFile = vmd.File()
-        self.__vmdFile.load(filepath=filepath)
+        self.__vmdFile.load(filepath=filepath, first_channel_keys_only=match_only, compact_bone_keys=True, sections=sections)
+        self.__half_frames = source_rate == 60
+        if source_rate == 60:
+            # Work in native MMD time before applying margin and scene retiming.
+            # Half frames remain representable in every Blender F-Curve.
+            for tracks in (self.__vmdFile.boneAnimation, self.__vmdFile.shapeKeyAnimation):
+                for keys in tracks.values():
+                    for key in keys:
+                        key.frame_number *= .5
+            for track in (self.__vmdFile.propertyAnimation, self.__vmdFile.cameraAnimation, self.__vmdFile.lampAnimation):
+                for key in track:
+                    key.frame_number *= .5
+        self.property_only = bool(self.__vmdFile.propertyAnimation) and not (
+            self.__vmdFile.boneAnimation or self.__vmdFile.shapeKeyAnimation)
+        self.__ik_names = {name for frame in self.__vmdFile.propertyAnimation for name, _ in frame.ik_states}
+        self.__morph_blocked = morph_blocked or {}
         logging.debug(str(self.__vmdFile.header))
         self.__scale = scale
         self.__convert_mmd_camera = convert_mmd_camera
         self.__convert_mmd_lamp = convert_mmd_lamp
         self.__bone_mapper = bone_mapper
         self.__bone_util_cls = BoneConverterPoseMode if use_pose_mode else BoneConverter
-        self.__frame_margin = frame_margin + 1
+        self.__frame_margin = frame_margin + 1 if frame_origin is None else frame_origin
+        time_scale = 2 if convert_to_60fps else 1
+        self.__nla_offset = 0
+        if use_NLA:
+            # All of the character's actions share this translation even if their first keys differ.
+            self.__nla_offset = nla_frame_offset(bpy.context.scene, time_scale, nla_at)
+        self.motion_start_frame = self.__frame_margin * time_scale + self.__nla_offset
         self.__mirror = use_mirror
         self.__use_NLA = use_NLA
         self.__convert_to_60fps = convert_to_60fps
@@ -280,8 +468,31 @@ class VMDImporter:
         self.__bone_cut_targets = None if bone_cut_targets is None else frozenset(bone_cut_targets)
         self.__morph_cut_targets = None if morph_cut_targets is None else frozenset(morph_cut_targets)
         self.__cut_cache = {'bone': {}, 'morph': {}}
+        self.__source_cut_cache = {'bone': {}, 'morph': {}}
         self.__cut_detection_seconds = 0.0
+        self.__bridge_result = cut_source_path is not None
+        self.__cut_source_rate = cut_source_rate
+        self.__cut_source = None
+        self.__source_morphs = None
+        # A genuine 60 Hz source already uses the target clock. Even a
+        # sparse pair two ticks apart may deliberately span two ticks.
+        self.__repair_scaled_intervals = (cut_source_rate == 30 if self.__bridge_result else not self.__half_frames)
+        if cut_source_path and (self.__repair_bone_cuts or self.__repair_morph_cuts):
+            try:
+                source = vmd.File()
+                source.load(filepath=cut_source_path, compact_bone_keys=True, sections=sections)
+                self.__cut_source = source
+                if cut_source_rate == 60 and source_rate == 30 and self.__repair_morph_cuts:
+                    # A 30 Hz intermediary cannot represent an authored odd
+                    # facial key. Morphs are independent of bridge physics.
+                    for keys in source.shapeKeyAnimation.values():
+                        for key in keys:
+                            key.frame_number *= .5
+                    self.__source_morphs = source.shapeKeyAnimation
+            except (OSError, vmd.InvalidFileError, struct.error) as exc:
+                logging.warning('Cannot read pre-bake motion for cut repair: %s', exc)
         self.assigned_action_count = 0
+        self.motion_end_frame = None
         self.replaced_actions = set()
         self.__pose_reference = {}
 
@@ -329,7 +540,12 @@ class VMDImporter:
         bones = self.__bone_mapper(obj) if self.__bone_mapper else obj.pose.bones
         return _MirrorMapper(bones) if self.__mirror else bones
 
-    def has_data_for(self, obj, match_names=False):
+    def __morph_tracks(self, mesh):
+        if self.__source_morphs is not None and (self.__morph_cut_targets is None or mesh in self.__morph_cut_targets):
+            return self.__source_morphs
+        return self.__vmdFile.shapeKeyAnimation
+
+    def has_data_for(self, obj, match_names=False, *, include_ik=True):
         """Read-only preflight; do not convert objects or replace old actions.
 
         Name matching is used before destructive model cleanup. It follows the
@@ -345,20 +561,24 @@ class VMDImporter:
         if kind == 'display':
             return bool(source.propertyAnimation)
         if kind == 'bone':
-            if not source.boneAnimation:
+            if not source.boneAnimation and not (include_ik and self.__ik_names):
                 return False
             if not match_names:
                 return True
             bones = self.__bone_map(obj)
             return (any(frames and bones.get(name) is not None for name, frames in source.boneAnimation.items())
-                    or any(bones.get(name) is not None for key in source.propertyAnimation for name, _ in key.ik_states))
+                    or (include_ik and any(bones.get(name) is not None for name in self.__ik_names)))
         if kind == 'morph':
+            tracks = self.__morph_tracks(obj)
             if not match_names:
-                return bool(source.shapeKeyAnimation)
+                return bool(tracks)
             # Match the names accepted by __assignToMesh, including its mirror
             # mapping. Mirroring changes values' targets, not accepted names.
             keys = obj.data.shape_keys.key_blocks
-            return any(frames and name in keys for name, frames in source.shapeKeyAnimation.items())
+            blocked = self.__morph_blocked.get(obj, ())
+            targets = _MirrorMapper(keys) if self.__mirror else keys
+            return any(frames and name in keys and targets.get(name).name not in blocked
+                       for name, frames in tracks.items())
         return False
 
     @staticmethod
@@ -374,20 +594,43 @@ class VMDImporter:
             obj = obj.data.shape_keys
         return kind, obj
 
-    def __motion_cut_frames(self, kind, name, frames):
-        """Analyze each imported source track once, without evaluating a scene."""
-        cache = self.__cut_cache[kind]
+    def __motion_cut_frames(self, kind, name, frames, *, authored=False):
+        """Cache events on each file's own clock, before adding any margin."""
+        cache = (self.__source_cut_cache if authored else self.__cut_cache)[kind]
         if name not in cache:
             from .motion_cuts import detect_bone_cuts, detect_morph_cuts
             start = time.perf_counter()
             detect = detect_bone_cuts if kind == 'bone' else detect_morph_cuts
-            cache[name] = {frame + self.__frame_margin for frame in detect(frames)}
+            cache[name] = detect(frames, allow_half_frames=self.__half_frames and not authored)
             self.__cut_detection_seconds += time.perf_counter() - start
         return cache[name]
+
+    def __bone_cut_plan(self, armature, pose_bones, tracks, *, authored=False):
+        from .cut_hierarchy import compensated_turns
+        physical = set()
+        if self.__bridge_result:
+            from mmd_tools.core.model import Model
+            from mmd_tools.core.rigid_body import MODE_STATIC
+            root = Model.findRoot(armature)
+            if root:
+                physical = {obj.mmd_rigid.bone for obj in Model(root).rigidBodies()
+                            if int(obj.mmd_rigid.type) != MODE_STATIC}
+        events = {}
+        for name, keys in tracks.items():
+            bone = pose_bones.get(name)
+            if bone is None or bone.name in physical:
+                continue
+            cuts = self.__motion_cut_frames('bone', name, keys, authored=authored)
+            if cuts:
+                events[name] = cuts
+        guarded = compensated_turns(tracks, pose_bones, events) if events else {}
+        return events, guarded
 
     def cut_repair_summary(self):
         return {'bone_events': sum(map(len, self.__cut_cache['bone'].values())),
                 'morph_events': sum(map(len, self.__cut_cache['morph'].values())),
+                'source_bone_events': sum(map(len, self.__source_cut_cache['bone'].values())),
+                'source_morph_events': sum(map(len, self.__source_cut_cache['morph'].values())),
                 'bone_tracks_scanned': len(self.__cut_cache['bone']),
                 'morph_tracks_scanned': len(self.__cut_cache['morph']),
                 'detection_seconds': self.__cut_detection_seconds}
@@ -395,10 +638,14 @@ class VMDImporter:
 
     @staticmethod
     def __minRotationDiff(prev_q, curr_q):
+        # ||p + q||² - ||p - q||² = 4 * dot(p, q). Blender calculates
+        # the dot in float32. Near a tie (including non-unit pose-mode
+        # input), keep the original double-precision comparison below.
+        dot = prev_q.dot(curr_q)
+        if abs(dot) > 1e-6 * (prev_q.magnitude ** 2 + curr_q.magnitude ** 2):
+            return -curr_q if dot < 0 else curr_q
         t1 = (prev_q.w - curr_q.w)**2 + (prev_q.x - curr_q.x)**2 + (prev_q.y - curr_q.y)**2 + (prev_q.z - curr_q.z)**2
         t2 = (prev_q.w + curr_q.w)**2 + (prev_q.x + curr_q.x)**2 + (prev_q.y + curr_q.y)**2 + (prev_q.z + curr_q.z)**2
-        #t1 = prev_q.rotation_difference(curr_q).angle
-        #t2 = prev_q.rotation_difference(-curr_q).angle
         return -curr_q if t2 < t1 else curr_q
 
     @staticmethod
@@ -409,18 +656,21 @@ class VMDImporter:
             kp0.interpolation = 'BEZIER'
         kp0.handle_right_type = 'FREE'
         kp1.handle_left_type = 'FREE'
-        d = (kp1.co - kp0.co) / 127.0
-        kp0.handle_right = kp0.co + Vector((d.x * bezier[0], d.y * bezier[1]))
-        kp1.handle_left = kp0.co + Vector((d.x * bezier[2], d.y * bezier[3]))
+        x, y = kp0.co
+        end_x, end_y = kp1.co
+        dx = (end_x - x) / 127.0
+        dy = (end_y - y) / 127.0
+        kp0.handle_right = (x + dx * bezier[0], y + dy * bezier[1])
+        kp1.handle_left = (x + dx * bezier[2], y + dy * bezier[3])
 
     @staticmethod
-    def __fixFcurveHandles(fcurve):
+    def __fixFcurveHandles(fcurve, endpoint_width=1):
         kp0 = fcurve.keyframe_points[0]
         kp0.handle_left_type = 'FREE'
-        kp0.handle_left = kp0.co + Vector((-1, 0))
+        kp0.handle_left = kp0.co + Vector((-endpoint_width, 0))
         kp = fcurve.keyframe_points[-1]
         kp.handle_right_type = 'FREE'
-        kp.handle_right = kp.co + Vector((1, 0))
+        kp.handle_right = kp.co + Vector((endpoint_width, 0))
 
     @staticmethod
     def __keyframe_insert_inner(fcurves: bpy.types.ActionFCurves, path: str, index: int, frame: float, value: float):
@@ -474,7 +724,7 @@ class VMDImporter:
                 compatible_rotation = lambda prev, curr: curr.make_compatible(prev) or curr
         return _ConverterWrap
 
-    def __assign_action(self, target: Union[bpy.types.ID, HasAnimationData], action: bpy.types.Action, cut_frames=(), curve_cut_frames=None):
+    def __assign_action(self, target: Union[bpy.types.ID, HasAnimationData], action: bpy.types.Action, cut_frames=(), curve_cut_frames=None, curve_sample_holds=None, scaled_curves=()):
         if not action.fcurves:
             # Unmatched bone/morph names must not replace existing animation
             # with an empty Action, or create an empty NLA strip.
@@ -482,27 +732,53 @@ class VMDImporter:
             return
         if self.__convert_to_60fps:
             from .import_options import retime_action_60fps
-            retime_action_60fps(action, cut_frames, curve_cut_frames)
+            retime_action_60fps(action, cut_frames, curve_cut_frames, curve_sample_holds, scaled_curves)
         if target.animation_data is None:
             target.animation_data_create()
 
         if not self.__use_NLA:
+            # A property-only VMD can be merged into an older, longer Action.
+            # Measure just its incoming keys, after time conversion.
+            end_frame = action.curve_frame_range[1]
             previous_action = target.animation_data.action
+            if previous_action and all(
+                    fc.data_path.endswith('.mmd_ik_toggle') or fc.data_path == 'mmd_root.show_meshes'
+                    for fc in action.fcurves):
+                # Only the switches named in a property clip replace existing channels.
+                merged = previous_action.copy()
+                merged.use_fake_user = False
+                for incoming in action.fcurves:
+                    old = merged.fcurves.find(incoming.data_path, index=incoming.array_index)
+                    if old:
+                        merged.fcurves.remove(old)
+                    dest = merged.fcurves.new(incoming.data_path, index=incoming.array_index)
+                    dest.keyframe_points.add(len(incoming.keyframe_points))
+                    for point, source in zip(dest.keyframe_points, incoming.keyframe_points):
+                        point.co = source.co
+                        point.interpolation = 'CONSTANT'
+                    dest.update()
+                bpy.data.actions.remove(action)
+                action = merged
             target.animation_data.action = action
             if previous_action is not None and previous_action != action:
                 self.replaced_actions.add(previous_action)
         else:
-            frame_current = bpy.context.scene.frame_current * (2 if self.__convert_to_60fps else 1)
+            strip_start = action.frame_range[0] + self.__nla_offset
             target_track: bpy.types.NlaTrack = target.animation_data.nla_tracks.new()
             target_track.name = action.name
-            target_strip = target_track.strips.new(action.name, frame_current, action)
+            # Blender 3.6 requires an integer for new(), but supports fractional strip bounds.
+            target_strip = target_track.strips.new(action.name, math.floor(strip_start), action)
+            if target_strip.frame_start != strip_start:
+                target_strip.frame_start_ui = strip_start
             target_strip.blend_type = 'COMBINE'
+            end_frame = target_strip.frame_end
+        self.motion_end_frame = end_frame if self.motion_end_frame is None else max(self.motion_end_frame, end_frame)
         self.assigned_action_count += 1
 
     def __assignToArmature(self, armObj, action_name=None):
         boneAnim = self.__vmdFile.boneAnimation
         logging.info('---- bone animations:%5d  target: %s', len(boneAnim), armObj.name)
-        if len(boneAnim) < 1:
+        if not boneAnim and not self.__ik_names:
             return
 
         action_name = action_name or armObj.name
@@ -516,13 +792,20 @@ class VMDImporter:
         if self.__mirror:
             _loc, _rot = _MirrorMapper.get_location, _MirrorMapper.get_rotation
 
-        class _Dummy: pass
-        dummy_keyframe_points = iter(lambda: _Dummy, None)
         prop_rot_map = {'QUATERNION':'rotation_quaternion', 'AXIS_ANGLE':'rotation_axis_angle'}
 
         bone_name_table = {}
         curve_cut_frames = {}
+        curve_sample_holds = {}
+        scaled_curves = set()
         repair_cuts = self.__repair_bone_cuts and (self.__bone_cut_targets is None or armObj in self.__bone_cut_targets)
+        output_cuts, output_guard = {}, {}
+        source_cuts, source_guard = {}, {}
+        if repair_cuts and self.__repair_scaled_intervals:
+            output_cuts, output_guard = self.__bone_cut_plan(armObj, pose_bones, boneAnim)
+        if repair_cuts and self.__cut_source is not None:
+            source_cuts, source_guard = self.__bone_cut_plan(armObj, pose_bones, self.__cut_source.boneAnimation, authored=True)
+        tracks = []
         for name, keyFrames in boneAnim.items():
             num_frame = len(keyFrames)
             if num_frame < 1:
@@ -535,27 +818,77 @@ class VMDImporter:
             assert(bone_name_table.get(bone.name, name) == name)
             bone_name_table[bone.name] = name
 
-            fcurves = [dummy_keyframe_points]*7 # x, y, z, r0, r1, r2, (r3)
+            fcurves = []
             data_path_rot = prop_rot_map.get(bone.rotation_mode, 'rotation_euler')
             reference = self.__pose_reference.get(bone.as_pointer())
             bone_rotation = reference[2] if reference else getattr(bone, data_path_rot)
-            default_values = list(reference[1] if reference else bone.location) + list(bone_rotation)
             data_path = 'pose.bones["%s"].location'%bone.name
             for axis_i in range(3):
-                fcurves[axis_i] = action.fcurves.new(data_path=data_path, index=axis_i, action_group=bone.name)
+                fcurves.append(action.fcurves.new(data_path=data_path, index=axis_i, action_group=bone.name))
             data_path = 'pose.bones["%s"].%s'%(bone.name, data_path_rot)
             for axis_i in range(len(bone_rotation)):
-                fcurves[3+axis_i] = action.fcurves.new(data_path=data_path, index=axis_i, action_group=bone.name)
+                fcurves.append(action.fcurves.new(data_path=data_path, index=axis_i, action_group=bone.name))
+            tracks.append((name, keyFrames, bone, fcurves, bone_rotation))
 
-            if repair_cuts:
-                cuts = self.__motion_cut_frames('bone', name, keyFrames)
-                if cuts:
-                    # Move a bone's complete transform together. Other bones,
-                    # and morph channels at that same time, keep their keys.
-                    curve_cut_frames['pose.bones["%s"].location' % bone.name] = cuts
-                    curve_cut_frames[data_path] = cuts
-                    curve_cut_frames['pose.bones["%s"].mmd_ik_toggle' % bone.name] = cuts
+        handles_ready = self.__bridge_result and _prepare_dense_handles(action, tracks, self.__frame_margin)
+        for name, keyFrames, bone, fcurves, bone_rotation in tracks:
+            num_frame = len(keyFrames)
+            reference = self.__pose_reference.get(bone.as_pointer())
+            default_values = list(reference[1] if reference else bone.location) + list(bone_rotation)
+            data_path = fcurves[-1].data_path
+            if name in output_cuts or name in source_cuts:
+                margin = self.__frame_margin
+                loc_path = fcurves[0].data_path
+                # Keep parent/child counter-rotations synchronized while allowing
+                # an independently authored translation jump on that bone.
+                for path in (loc_path, data_path):
+                    imported = output_cuts.get(name, set())
+                    authored = source_cuts.get(name, set())
+                    if path == data_path:
+                        guarded = output_guard.get(name, set()) | source_guard.get(name, set())
+                        imported, authored = imported - guarded, authored - guarded
+                    if self.__cut_source_rate == 60 and self.__bridge_result:
+                        # MMD registers input on its 30 Hz grid. For a real 60 Hz
+                        # hard cut, reconstruct the odd sample on the original
+                        # side of the switch, keeping the source timestamp.
+                        curve_sample_holds[path] = {margin + (tick if tick % 2 else tick - 1) / 2:
+                                                   margin + (tick + 1 if tick % 2 else tick - 2) / 2
+                                                   for tick in authored}
+                    else:
+                        curve_cut_frames[path] = {frame + margin for frame in imported | authored}
+                if loc_path in curve_cut_frames:
+                    curve_cut_frames[bone.path_from_id('mmd_ik_toggle')] = curve_cut_frames[loc_path]
 
+            converter = self.__getBoneConverter(bone)
+            indices = tuple(converter.convert_interpolation((0, 16, 32))) + (48,) * len(bone_rotation)
+            keyFrames.sort(key=lambda x:x.frame_number)
+            def transformed_keys():
+                prev_rot = bone_rotation if extra_frame else None
+                last_location = last_rotation = None
+                for k in keyFrames:
+                    # Bridge captures repeat static location/rotation channels on every tick.
+                    location, rotation = k.location, k.rotation
+                    if location != last_location:
+                        loc = converter.convert_location(_loc(location))
+                        last_location = location
+                    if rotation != last_rotation:
+                        curr_rot = converter.convert_rotation(_rot(rotation))
+                        if prev_rot is not None:
+                            curr_rot = converter.compatible_rotation(prev_rot, curr_rot)
+                        prev_rot = curr_rot
+                        last_rotation = rotation
+                    yield loc, prev_rot
+
+            if num_frame >= 32:
+                # Dense bridge curves without an authored cut can be written
+                # directly on the destination timeline, handles included.
+                scale_time = self.__bridge_result and self.__convert_to_60fps and not (
+                    output_cuts.get(name) or source_cuts.get(name))
+                _write_bone_channels(fcurves, transformed_keys(), keyFrames, default_values, indices,
+                                     self.__frame_margin, 2 if scale_time else 1, handles_ready=handles_ready)
+                if scale_time:
+                    scaled_curves.update(fcurves)
+                continue
             for i in range(len(default_values)):
                 c = fcurves[i]
                 c.keyframe_points.add(extra_frame+num_frame)
@@ -566,30 +899,11 @@ class VMDImporter:
                     kp.interpolation = 'LINEAR'
                 fcurves[i] = kp_iter
 
-            converter = self.__getBoneConverter(bone)
-            prev_rot = bone_rotation if extra_frame else None
-            prev_kps, indices = None, tuple(converter.convert_interpolation((0, 16, 32)))+(48,)*len(bone_rotation)
-            keyFrames.sort(key=lambda x:x.frame_number)
-            for k, x, y, z, r0, r1, r2, r3 in zip(keyFrames, *fcurves):
+            prev_kps = None
+            for k, (loc, rot), curr_kps in zip(keyFrames, transformed_keys(), zip(*fcurves)):
                 frame = k.frame_number + self.__frame_margin
-                loc = converter.convert_location(_loc(k.location))
-                curr_rot = converter.convert_rotation(_rot(k.rotation))
-                if prev_rot is not None:
-                    curr_rot = converter.compatible_rotation(prev_rot, curr_rot)
-                    #FIXME the rotation interpolation has slightly different result
-                    #   Blender: rot(x) = prev_rot*(1 - bezier(t)) + curr_rot*bezier(t)
-                    #       MMD: rot(x) = prev_rot.slerp(curr_rot, factor=bezier(t))
-                prev_rot = curr_rot
-
-                x.co = (frame, loc[0])
-                y.co = (frame, loc[1])
-                z.co = (frame, loc[2])
-                r0.co = (frame, curr_rot[0])
-                r1.co = (frame, curr_rot[1])
-                r2.co = (frame, curr_rot[2])
-                r3.co = (frame, curr_rot[-1])
-
-                curr_kps = (x, y, z, r0, r1, r2, r3)
+                for kp, value in zip(curr_kps, (*loc, *rot)):
+                    kp.co = (frame, value)
                 if prev_kps is not None:
                     interp = k.interp
                     for idx, prev_kp, kp in zip(indices, prev_kps, curr_kps):
@@ -597,14 +911,10 @@ class VMDImporter:
                 prev_kps = curr_kps
 
         for c in action.fcurves:
-            self.__fixFcurveHandles(c)
+            self.__fixFcurveHandles(c, 2 if c in scaled_curves else 1)
 
-        # # ensure IK's default state
-        # for b in armObj.pose.bones:
-        #     if not b.mmd_ik_toggle:
-        #         b.mmd_ik_toggle = True
-
-        # property animation
+        has_transforms = bool(action.fcurves)
+        switches = {}
         propertyAnim = self.__vmdFile.propertyAnimation
         if len(propertyAnim) > 0:
             logging.info('---- IK animations:%5d  target: %s', len(propertyAnim), armObj.name)
@@ -616,12 +926,58 @@ class VMDImporter:
                     if not bone:
                         continue
 
-                    self.__keyframe_insert(action.fcurves, f'pose.bones["{bone.name}"].mmd_ik_toggle', frame, enable)
+                    switches.setdefault(bone.name, {})[frame] = bool(enable)
 
-        self.__assign_action(armObj, action, curve_cut_frames=curve_cut_frames)
+        for name, track in switches.items():
+            curve = action.fcurves.new(armObj.pose.bones[name].path_from_id('mmd_ik_toggle'))
+            curve.keyframe_points.add(len(track))
+            for key, (frame, enabled) in zip(curve.keyframe_points, sorted(track.items())):
+                key.co = (frame, float(enabled))
+                key.interpolation = 'CONSTANT'
+            curve.update()
+
+        self.__assign_action(armObj, action, curve_cut_frames=curve_cut_frames,
+                             curve_sample_holds=curve_sample_holds, scaled_curves=scaled_curves)
+        if switches or (has_transforms and not self.__use_NLA):
+            self.__sync_ik(armObj, switches, has_transforms)
+
+    def __sync_ik(self, armature, switches, reset_defaults):
+        from .import_transaction import current_transaction
+        from mmd_tools.properties.bone import ik_control_constraints
+        transaction = current_transaction()
+        by_target = ik_control_constraints(armature)
+        names = set(switches)
+        if reset_defaults and not self.__use_NLA:
+            names.update(by_target)
+        for name in names:
+            track = switches.get(name, {})
+            bone = armature.pose.bones[name]
+            state = track[min(track)] if track else True
+            constraints = by_target.get(name, ())
+            if transaction:
+                for constraint in constraints:
+                    transaction.ik_influences.setdefault(constraint, constraint.influence)
+            if not self.__use_NLA:
+                bone.mmd_ik_toggle = state
+            for constraint in constraints:
+                path = constraint.path_from_id('influence')
+                if armature.animation_data.drivers.find(path):
+                    continue
+                if self.__use_NLA or len(set(track.values())) > 1:
+                    # Scope upstream's IK property drivers to animated chains in 3.6.
+                    driver = constraint.driver_add('influence').driver
+                    if transaction:
+                        transaction.ik_drivers.add(constraint)
+                    driver.type = 'AVERAGE'
+                    var = driver.variables.new()
+                    var.type = 'SINGLE_PROP'
+                    var.targets[0].id = armature
+                    var.targets[0].data_path = bone.path_from_id('mmd_ik_toggle')
+                else:
+                    constraint.influence = float(state)
 
     def __assignToMesh(self, meshObj, action_name=None):
-        shapeKeyAnim = self.__vmdFile.shapeKeyAnimation
+        shapeKeyAnim = self.__morph_tracks(meshObj)
         logging.info('---- morph animations:%5d  target: %s', len(shapeKeyAnim), meshObj.name)
         if len(shapeKeyAnim) < 1:
             return
@@ -643,21 +999,42 @@ class VMDImporter:
                 continue
             logging.info('(mesh) frames:%5d  name: %s', len(keyFrames), name)
             shapeKey = shapeKeyDict[name]
-            fcurve = action.fcurves.new(data_path='key_blocks["%s"].value'%shapeKey.name)
-            if repair_cuts:
+            if shapeKey.name in self.__morph_blocked.get(meshObj, ()):
+                continue
+            fcurve = action.fcurves.new(data_path=shapeKey.path_from_id('value'))
+            if repair_cuts and self.__repair_scaled_intervals:
                 cuts = self.__motion_cut_frames('morph', name, keyFrames)
+                if self.__cut_source is not None:
+                    original = self.__cut_source.shapeKeyAnimation.get(name, ())
+                    cuts = cuts | self.__motion_cut_frames('morph', name, original, authored=True)
                 if cuts:
-                    curve_cut_frames[fcurve.data_path] = cuts
+                    curve_cut_frames[fcurve.data_path] = {f + self.__frame_margin for f in cuts}
             fcurve.keyframe_points.add(len(keyFrames))
             keyFrames.sort(key=lambda x:x.frame_number)
             for k, v in zip(keyFrames, fcurve.keyframe_points):
                 v.co = (k.frame_number+self.__frame_margin, k.weight)
                 v.interpolation = 'LINEAR'
             weights = tuple(i.weight for i in keyFrames)
-            shapeKey.slider_min = min(shapeKey.slider_min, floor(min(weights)))
-            shapeKey.slider_max = max(shapeKey.slider_max, ceil(max(weights)))
+            self.__extend_default_bound(shapeKey, 'slider_min', floor(min(weights)), min)
+            self.__extend_default_bound(shapeKey, 'slider_max', ceil(max(weights)), max)
 
         self.__assign_action(meshObj.data.shape_keys, action, curve_cut_frames=curve_cut_frames)
+
+    @staticmethod
+    def __extend_default_bound(key, attr, extreme, choose):
+        current = getattr(key, attr)
+        required = choose(current, extreme)
+        if required == current:
+            return
+        owner = key.id_data
+        tag = '_mmd_vmd_auto_' + attr
+        default = key.bl_rna.properties[attr].default
+        if current != default and current != owner.get(tag, {}).get(key.name):
+            return
+        setattr(key, attr, required)
+        if tag not in owner:
+            owner[tag] = {}
+        owner[tag][key.name] = getattr(key, attr)
 
     def __assignToRoot(self, rootObj, action_name=None):
         propertyAnim = self.__vmdFile.propertyAnimation
