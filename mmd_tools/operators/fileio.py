@@ -128,14 +128,17 @@ def _parse_preset_literal(node):
         return +operand if isinstance(node.op, ast.UAdd) else -operand
     raise ValueError(f"Unsupported preset value: {type(node).__name__}")
 
-def apply_operator_preset(operator, preset_name, slot=None):
+def apply_operator_preset(operator, preset_name, slot=None, operator_id=None):
     """Apply a saved preset to an operator instance"""
     if not preset_name:
         return False
 
     try:
         from .. import preset_store
-        operator_id = operator.__class__.bl_idname.replace('mmd_tools_drop.', 'mmd_tools.', 1)
+        if operator_id is None:
+            operator_id = operator.__class__.bl_idname.replace('mmd_tools_drop.', 'mmd_tools.', 1)
+        # An operator property update receives OperatorProperties in Blender 3.6.
+        properties = getattr(operator, 'properties', operator)
         preset_code = preset_store.source(operator_id, preset_name, slot)
         if preset_code is None:
             return False
@@ -158,7 +161,7 @@ def apply_operator_preset(operator, preset_name, slot=None):
                 except ValueError:
                     continue
                 for target in targets:
-                    prop = operator.properties.bl_rna.properties.get(target.attr)
+                    prop = properties.bl_rna.properties.get(target.attr)
                     if prop is None or prop.is_readonly or prop.is_hidden or prop.type in {'POINTER', 'COLLECTION'}:
                         continue
                     if target.attr in {'filepath', 'directory', 'filter_glob'}:
