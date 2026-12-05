@@ -1,6 +1,8 @@
-# MMD Tools 3.6 续更版 v3.1.0
+# MMD Tools 3.6 续更版 v3.1.1
 
 **适用于 Blender 3.6。内置 MMD 桥与实验性本地物理支持 Windows x64。**
+
+3.1.1 修复了覆盖安装旧版 MMD Tools 后，勾选启用时提示找不到 `rename_morph` 的问题。遇到这个报错，可以直接安装下面的修复包，再勾选启用。
 
 - **内置 MMD 桥烘焙。** 已有动作，在「MMD → 场景设置」点击「一键使用内置MMD桥烘焙物理」。新导入的动作，在 VMD 导入窗口勾选「导入时用桥烘焙物理」。支持直接烘焙到 30 或 60 fps，完成后自动回到 Blender。
 - **自动识别 VMD。** 选角色根空物体或网格可导入动作和表情，选骨架只换动作，选已绑定的 `.placeholder` 只换表情。镜头 VMD 可以自动交给活动相机。
@@ -9,6 +11,6 @@
 
 ### 安装
 
-下载 `MMD-Tools-3.6-Continued-v3.1.0.zip`，在 Blender 的「编辑 → 偏好设置 → 插件 → 安装」中直接选择 ZIP，启用后重启。旧版续更版也可在插件偏好中检查更新。
+下载 `MMD-Tools-3.6-Continued-v3.1.1.zip`，在 Blender 的「编辑 → 偏好设置 → 插件 → 安装」中直接选择 ZIP，启用后重启。旧版续更版也可在插件偏好中检查更新。
 
-[图文使用说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/blob/v3.1.0/README.md) · [完整更新记录](https://github.com/DmXgDr/mmd-tools-3.6-continued/blob/v3.1.0/CHANGELOG.md)
+[图文使用说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/blob/v3.1.1/README.md) · [完整更新记录](https://github.com/DmXgDr/mmd-tools-3.6-continued/blob/v3.1.1/CHANGELOG.md)

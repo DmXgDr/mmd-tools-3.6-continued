@@ -3,7 +3,7 @@
 bl_info = {
     "name": "MMD Tools 3.6 续更版",
     "author": "sugiany / UuuNyaa / rintrint / MMD Tools 贡献者 / 晓光忆时",
-    "version": (3, 1, 0),
+    "version": (3, 1, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > MMD Tools Panel",
     "description": "MMD Tools 3.1 · 分类导入 VMD、MMDBridge 一键烘焙、MMD-Station仿mmd本体物理（实验性）",
@@ -14,7 +14,7 @@ bl_info = {
     "category": "Object",
 }
 
-ENHANCED_RELEASE = "3.1.0"
+ENHANCED_RELEASE = "3.1.1"
 
 # The release version is independent of the existing model-data compatibility
 # marker. Keep the latter stable for previously saved models and integrations.
@@ -25,6 +25,23 @@ INTEGRATED_DROP_VERSION = (2, 0, 0)
 
 import bpy
 
+def _clear_cached_submodules():
+    # Blender 3.6 reloads only the package after replacing an installed ZIP.
+    # A failed enable can also leave children cached without a parent package.
+    import importlib
+    import sys
+
+    prefix = __name__ + "."
+    for name in tuple(sys.modules):
+        if name.startswith(prefix):
+            module = sys.modules.pop(name)
+            child = name[len(prefix):]
+            if child in globals() and globals()[child] is module:
+                del globals()[child]
+    importlib.invalidate_caches()
+
+
+_clear_cached_submodules()
 from mmd_tools import auto_load
 auto_load.init()
 

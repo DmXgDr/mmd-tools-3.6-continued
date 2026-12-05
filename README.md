@@ -1,10 +1,10 @@
 # MMD Tools 3.6 续更版
 
-**MMD Tools v3.1.0 · 适用于 Blender 3.6 · 基于 MMD Tools 2.10.3**
+**MMD Tools v3.1.1 · 适用于 Blender 3.6 · 基于 MMD Tools 2.10.3**
 
 发布标题：**MMD Tools 3.6 非官方续更版——高版本功能移植与个人定制**
 
-[下载 v3.1.0 插件 ZIP](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/download/v3.1.0/MMD-Tools-3.6-Continued-v3.1.0.zip) · [正式版发布说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/tag/v3.1.0)
+[下载 v3.1.1 插件 ZIP](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/download/v3.1.1/MMD-Tools-3.6-Continued-v3.1.1.zip) · [正式版发布说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/tag/v3.1.1)
 
 <a id="preview-31"></a>
 
@@ -86,7 +86,7 @@ MMD Tools 用于在 Blender 中导入和导出 MMD 模型、动作与姿态，�
 
 ## 安装
 
-1. 下载发布附件中的 `MMD-Tools-3.6-Continued-v3.1.0.zip` **插件安装包**，不要解压。
+1. 下载发布附件中的 `MMD-Tools-3.6-Continued-v3.1.1.zip` **插件安装包**，不要解压。
 2. 在 Blender 的「编辑 → 偏好设置 → 插件 → 安装」中选择该 ZIP，启用 **MMD Tools 3.6 续更版**。
 3. 安装或升级后重启 Blender，再打开工程。
 
@@ -485,9 +485,9 @@ PMX 文件中的字符串长度或记录数量为负数、数据提前结束等�
 
 ## 常见问题
 
-**v3.1.0 与原版 2.10.3 是什么关系？**
+**v3.1.1 与原版 2.10.3 是什么关系？**
 
-**MMD Tools v3.1.0** 是本非官方续更版的发行编号，插件详情、安装包和文档均使用这个版本号。代码基于原版 2.10.3，并移植本文列出的高版本功能；它不代表上游官方发布了一个同名版本。适用的 Blender 版本仍为 3.6。
+**MMD Tools v3.1.1** 是本非官方续更版的发行编号，插件详情、安装包和文档均使用这个版本号。代码基于原版 2.10.3，并移植本文列出的高版本功能；它不代表上游官方发布了一个同名版本。适用的 Blender 版本仍为 3.6。
 
 **拖入文件没有出现窗口？**
 
