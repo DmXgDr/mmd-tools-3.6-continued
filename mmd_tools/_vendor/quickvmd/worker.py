@@ -734,6 +734,9 @@ def run(job):
         source_rate, rate = config.get('source_rate',30), config.get('rate',30)
         preroll = int(config.get('preroll', timing.DEFAULT_PREROLL))
         model = Path(config['model'])
+        if config.get('model_export'):
+            host.status('正在从工程副本导出骨架和物理')
+            blender_helper(job,config,host,'prepare_scene_model.py',job)
         # MMD 9.32's legacy file loader does not reliably round-trip Japanese
         # filenames on a Chinese Windows code page. Physics uses the model data.
         # Import the same PMX codec as Blender in this isolated worker.
@@ -742,7 +745,9 @@ def run(job):
             sys.path.insert(0, addon_path)
         staged_model = prepare_model(model, runtime, job, config, host)
         print('Capture PMX:', staged_model.name, flush=True)
-        header_name = model_header(model)
+        header_name = (config['model_title'].encode('shift_jis','replace')[:20].ljust(20,b'\0')
+                       if 'model_title' in config else model_header(model))
+        if config.get('model_stem'):model=Path(config['model_stem']+'.pmx')
         # Retain the authored cut keys for this import, including on reuse.
         cut_source = ''
         if config.get('cut_from_edit_cache'):

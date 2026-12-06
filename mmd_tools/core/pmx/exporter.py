@@ -511,13 +511,22 @@ class __PmxExporter:
 
         if unused_counts < 3:
             convertIKLimitAngles = pmx.importer.PMXImporter.convertIKLimitAngles
-            bone_matrix = matmul(pose_bone.id_data.matrix_world, pose_bone.matrix)
+            bone_matrix = (pose_bone.bone.matrix_local if getattr(self, '_bridge_rest', False) else
+                           matmul(pose_bone.id_data.matrix_world, pose_bone.matrix))
             minimum, maximum = convertIKLimitAngles(minimum, maximum, bone_matrix, invert=True)
             ik_link.minimumAngle = list(minimum)
             ik_link.maximumAngle = list(maximum)
 
         return self.__exportIKLinks(pose_bone.parent, count - 1, bone_map, ik_links + [ik_link], custom_bone)
 
+
+    def bridge_ik(self, root, armature, indices):
+        self._bridge_rest = True
+        self.__armature = armature
+        self.__model = pmx.Model()
+        self.__model.bones = [pmx.Bone() for _ in indices]
+        self.__exportIK(root, indices)
+        return self.__model.bones
 
     def __exportIK(self, root, bone_map):
         """ Export IK constraints
@@ -607,7 +616,8 @@ class __PmxExporter:
         for c in valid_children:
             if c.bone.use_connect:
                 return c
-            length = (c.head - target_bone.tail).length
+            length = ((c.bone.head_local - target_bone.bone.tail_local).length if getattr(self, '_bridge_rest', False)
+                      else (c.head - target_bone.tail).length)
             if min_length is None or length < min_length:
                 min_length = length
                 r = c
@@ -1406,3 +1416,7 @@ def export(filepath, **kwargs):
     logging.info('----------------------------------------')
     logging.info(' %s module'%__name__)
     logging.info('****************************************')
+
+
+def bridge_ik_records(root, armature, indices):
+    return __PmxExporter().bridge_ik(root, armature, indices)

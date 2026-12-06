@@ -78,11 +78,14 @@ class SelectRigidBody(bpy.types.Operator):
 
         return { 'FINISHED' }
 
+from .. import preset_ui
+
+@preset_ui.managed
 class AddRigidBody(bpy.types.Operator):
     bl_idname = 'mmd_tools.rigid_body_add'
     bl_label = 'Add Rigid Body'
     bl_description = 'Add Rigid Bodies to selected bones'
-    bl_options = {'REGISTER', 'UNDO', 'PRESET', 'INTERNAL'}
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     name_j: bpy.props.StringProperty(
         name='Name',
@@ -260,6 +263,7 @@ class AddRigidBody(bpy.types.Operator):
                 self.name_j = '$name_j'
             if self.name_e == 'Rigid_e':
                 self.name_e = '$name_e'
+        preset_ui.begin(self,context)
         vm = context.window_manager
         return vm.invoke_props_dialog(self)
 
@@ -314,11 +318,12 @@ class RigidBodyDeleteBake(bpy.types.Operator):
 
         return {'FINISHED'}
 
+@preset_ui.managed
 class AddJoint(bpy.types.Operator): 
     bl_idname = 'mmd_tools.joint_add'
     bl_label = 'Add Joint'
     bl_description = 'Add Joint(s) to selected rigidbody objects'
-    bl_options = {'REGISTER', 'UNDO', 'PRESET', 'INTERNAL'}
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     use_bone_rotation: bpy.props.BoolProperty(
         name='Use Bone Rotation',
@@ -444,6 +449,7 @@ class AddJoint(bpy.types.Operator):
         return { 'FINISHED' }
 
     def invoke(self, context, event):
+        preset_ui.begin(self,context)
         vm = context.window_manager
         return vm.invoke_props_dialog(self)
 

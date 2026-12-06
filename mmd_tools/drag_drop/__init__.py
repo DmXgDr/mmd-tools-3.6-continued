@@ -23,44 +23,6 @@ _jobs = deque()
 _busy = False
 _classes = []
 _status = '等待初始化'
-_session_settings = {}
-
-
-class MMD_TOOLS_DROP_OT_RemovePreset(bpy.types.Operator):
-    bl_idname = 'mmd_tools_drop.remove_preset'
-    bl_label = '删除选中的导入预设'
-    bl_description = '删除这个预设；使用它的默认预设设置会恢复为默认'
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        from .. import preset_store
-        from ..operators.fileio import get_preset_directories
-        op = context.active_operator
-        if not op or not hasattr(op, 'drop_preset'):
-            return {'CANCELLED'}
-        selected = op.drop_preset
-        if selected in {'', '__CURRENT__', '__DEFAULT__'}:
-            return {'CANCELLED'}
-        operator_id = op.__class__.bl_idname.replace('mmd_tools_drop.', 'mmd_tools.', 1)
-        if ':' in selected:
-            operator_id, selected = selected.split(':', 1)
-        for folder in get_preset_directories(operator_id):
-            filename = os.path.join(folder, selected + '.py')
-            if os.path.isfile(filename):
-                if bpy.utils.is_path_builtin(filename):
-                    self.report({'WARNING'}, '内置预设不能删除')
-                    return {'CANCELLED'}
-                try:
-                    os.remove(filename)
-                except OSError as exc:
-                    self.report({'ERROR'}, str(exc))
-                    return {'CANCELLED'}
-                break
-        for slot, entry in list(preset_store.records().items()):
-            if slot.split('@')[0] == operator_id and entry.get('name') == selected:
-                preset_store.save(slot, '__DEFAULT__')
-        op.drop_preset = '__CURRENT__'
-        return {'FINISHED'}
 
 
 def native_operator(name):
@@ -191,7 +153,8 @@ def tick():
         while _incoming:
             paths, route = _incoming.popleft()
             _jobs.extend(group_jobs(paths, route))
-        if not _busy and not file_browser_open() and _jobs:
+        from ..operators import bridge_bake
+        if not _busy and not bridge_bake.pending_model() and not bridge_bake._job and not file_browser_open() and _jobs:
             name, paths, route = _jobs.popleft()
             override = context_for(route)
             if not override:
@@ -202,10 +165,6 @@ def tick():
                     batches = vmd_drop_jobs(bpy.context, paths, route)
                     (name, paths, route), *remaining = batches
                     _jobs.extendleft(reversed(remaining))
-                if name is None:
-                    _status = '所选对象无法接收此 VMD：' + os.path.basename(paths[0])
-                    show_error(_status)
-                    return .25
                 op = native_operator(name)
                 if not op.poll():
                     _status = '原导入器当前不可用；VMD/VPD 请先选中接收对象'
@@ -229,7 +188,9 @@ def property_arguments(instance, operator):
         key = prop.identifier
         # Collection containers are read-only RNA references, but operator
         # invocation accepts their contents (notably files) as dictionaries.
-        if key == 'rna_type' or (prop.is_readonly and key != 'files'):
+        if key in {'rna_type','mmd_preset','cam_preset','mmd_preset_token'} or (prop.is_readonly and key != 'files'):
+            continue
+        if key.startswith('cam_') and not getattr(instance,'cam_bank_ready',False) and not instance.properties.is_property_set(key,ghost=False):
             continue
         value = getattr(instance, key)
         if prop.type == 'COLLECTION':
@@ -238,32 +199,6 @@ def property_arguments(instance, operator):
         elif prop.type != 'POINTER':
             args[key] = value[:] if getattr(prop, 'is_array', False) else value
     return args
-
-
-def setting_keys(name):
-    """Match the original RNA's session-save rules, excluding path payloads."""
-    for prop in native_operator(name).get_rna_type().properties:
-        if (prop.identifier not in {'rna_type', 'filepath', 'directory', 'files', 'filter_glob', 'convert_to_60fps'}
-                and not prop.is_readonly and not getattr(prop, 'is_skip_save', False)
-                and prop.type not in {'COLLECTION', 'POINTER'}):
-            yield prop.identifier
-
-
-def restore_settings(instance, name, slot=None):
-    saved = _session_settings.get(slot or name, {})
-    for key in setting_keys(name):
-        # Explicit arguments and preset values take precedence over history.
-        if key in saved and not instance.properties.is_property_set(key):
-            try:
-                setattr(instance, key, saved[key])
-            except (TypeError, ValueError):
-                # Dynamic enum entries can disappear when user dictionaries change.
-                pass
-
-
-def remember_settings(instance, name, slot=None):
-    args = property_arguments(instance, native_operator(name))
-    _session_settings[slot or name] = {key: args[key] for key in setting_keys(name) if key in args}
 
 
 def build_import_class(original, name):
@@ -279,43 +214,6 @@ def build_import_class(original, name):
     preset_properties.update(import_model='default_pmx_import_preset', import_vpd='default_vpd_import_preset')
     preset_property = preset_properties[name]
     is_vmd = name in vmd_profiles.OPERATORS.values()
-    if is_vmd:
-        from ..preferences import get_preset_items_for_operator
-        from ..operators.fileio import apply_operator_preset
-        # Enum numbers must survive additions and removals while the dialog is open.
-        preset_numbers = {'__CURRENT__': 0, '__DEFAULT__': 1}
-        def preset_items(self, context):
-            slot = 'mmd_tools.import_vmd@60' if name == 'import_vmd' and context and vmd_profiles.preferred_fps(context) == 60 else None
-            items = [('__CURRENT__', '当前导入设置', '')] + get_preset_items_for_operator('mmd_tools.' + name, slot)
-            if name == 'import_vmd' and context and self.filepath:
-                paths = [os.path.join(self.directory, f.name) for f in self.files] or [self.filepath]
-                modes = {vmd_profiles.route(context, path) for path in paths}
-                if modes in ({'CAMERA'}, {'MORPH'}):
-                    legacy = 'mmd_tools.' + vmd_profiles.OPERATORS[modes.pop()]
-                    existing = {item[0] for item in items}
-                    items.extend((legacy + ':' + key, label, tip)
-                                 for key, label, tip in get_preset_items_for_operator(legacy)
-                                 if key not in existing)
-            return [(key, label, tip, preset_numbers.setdefault(key, len(preset_numbers)))
-                    for key, label, tip in items]
-        def select_preset(self, context):
-            if self.drop_preset == '__CURRENT__':
-                return
-            if self.drop_preset != '__DEFAULT__':
-                slot = 'mmd_tools.import_vmd@60' if name == 'import_vmd' and vmd_profiles.preferred_fps(context) == 60 else None
-                operator_id, preset = 'mmd_tools.' + name, self.drop_preset
-                if ':' in preset:
-                    operator_id, preset = preset.split(':', 1)
-                    slot = None
-                apply_operator_preset(self, preset, slot, operator_id)
-            else:
-                properties = getattr(self, 'properties', self)
-                for key in setting_keys(name):
-                    properties.property_unset(key)
-                self.convert_to_60fps = vmd_profiles.preferred_fps(context) == 60
-                self.timeline_rate_explicit = False
-        annotations['drop_preset'] = bpy.props.EnumProperty(name='导入预设', items=preset_items,
-                update=select_preset, options={'SKIP_SAVE', 'HIDDEN'})
     original_draw = getattr(original, 'draw', None)
 
     @classmethod
@@ -331,13 +229,7 @@ def build_import_class(original, name):
         try:
             explicit = self.convert_to_60fps if is_vmd and self.properties.is_property_set('convert_to_60fps') else None
             preset = vmd_profiles.default_preset(self, context) if is_vmd else preset_property
-            if is_vmd:
-                self.load_preferences_on_invoke(context, preset)
-                self._vmd_session_slot = (name, self.__class__._preferences_signature)
-                restore_settings(self, name, self._vmd_session_slot)
-            else:
-                restore_settings(self, name)
-                self.load_preferences_on_invoke(context, preset)
+            self.load_preferences_on_invoke(context, preset)
             if is_vmd:
                 from ..operators.fileio import initialize_vmd_timing
                 initialize_vmd_timing(self, context, explicit)
@@ -358,15 +250,6 @@ def build_import_class(original, name):
             self.layout.label(text='导入 %d 个文件' % len(self.files), icon='IMPORT')
         else:
             self.layout.label(text=os.path.basename(self.filepath), icon='IMPORT')
-        if is_vmd:
-            row = self.layout.row(align=True)
-            row.context_pointer_set('active_operator', self)
-            row.prop(self, 'drop_preset', text='导入预设')
-            add = row.operator('wm.operator_preset_add', text='', icon='ADD')
-            add.operator = native_operator(name).get_rna_type().identifier
-            remove = row.row(align=True)
-            remove.enabled = self.drop_preset not in {'', '__CURRENT__', '__DEFAULT__'}
-            remove.operator('mmd_tools_drop.remove_preset', text='', icon='REMOVE')
         if original_draw:
             original_draw(self, context)
         else:
@@ -380,7 +263,8 @@ def build_import_class(original, name):
             op = native_operator(name)
             result = op('EXEC_DEFAULT', False, **property_arguments(self, op))
             if 'FINISHED' in result:
-                remember_settings(self, name, getattr(self, '_vmd_session_slot', None))
+                from .. import preset_ui
+                preset_ui.finish(self, True)
             _status = ('已导入：' if 'FINISHED' in result else '导入已取消：') + os.path.basename(self.filepath)
             return result
         except Exception as exc:
@@ -401,7 +285,7 @@ def build_import_class(original, name):
         '__module__': __name__, '__annotations__': annotations,
         'bl_idname': 'mmd_tools_drop.' + name, 'bl_label': original.bl_label,
         'bl_description': original.bl_description,
-        'bl_options': {'REGISTER', 'UNDO', 'INTERNAL'} if is_vmd else {'REGISTER', 'UNDO', 'PRESET', 'INTERNAL'},
+        'bl_options': {'REGISTER', 'UNDO', 'INTERNAL'},
         'filename_ext': original.filename_ext, 'poll': poll, 'invoke': invoke,
         'draw': draw, 'execute': execute, 'cancel': cancel,
     })
@@ -460,7 +344,7 @@ def register():
         (fileio.ImportPmx, 'import_model'), (fileio.ImportVmd, 'import_vmd'),
         (fileio.ImportVmdMorph, 'import_vmd_morph'), (fileio.ImportVmdCamera, 'import_vmd_camera'),
         (fileio.ImportVpd, 'import_vpd'))]
-    classes += [MMD_TOOLS_DROP_OT_Clear, MMD_TOOLS_DROP_OT_RemovePreset]
+    classes += [MMD_TOOLS_DROP_OT_Clear]
     try:
         for cls in classes:
             bpy.utils.register_class(cls)
@@ -490,7 +374,6 @@ def unregister():
     atexit.unregister(shutdown)
     _incoming.clear()
     _jobs.clear()
-    _session_settings.clear()
     _busy = False
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

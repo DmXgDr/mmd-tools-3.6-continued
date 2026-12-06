@@ -35,9 +35,6 @@ def get_replacement_char():
     addon = bpy.context.preferences.addons.get(__package__)
     return addon.preferences.replacement_char if addon else '_'
 
-_preset_enum_cache = {}
-
-
 def _update_drag_drop(self, context):
     from . import drag_drop
     if not self.enable_mmd_drag_drop:
@@ -47,20 +44,7 @@ def _update_drag_drop(self, context):
 
 
 def get_preset_items_for_operator(operator_bl_idname, slot=None):
-    """Get preset items for EnumProperty"""
-    items = [("__DEFAULT__", "Default", "Use built-in defaults")]
-    try:
-        from .operators import fileio
-
-        presets = fileio.get_available_presets(operator_bl_idname)
-        saved = preset_store.records().get(slot or operator_bl_idname, {}).get('name')
-        if saved and saved != '__DEFAULT__' and saved not in presets:
-            presets.append(saved)
-        items.extend((preset, preset, f"Use preset: {preset}") for preset in presets)
-    except Exception:
-        pass
-    # Retain every returned string across redraws, even if preset files change.
-    return _preset_enum_cache.setdefault((operator_bl_idname, tuple(items)), items)
+    return preset_store.items(operator_bl_idname)
 
 def get_pmx_import_preset_items(self, context):
     return get_preset_items_for_operator("mmd_tools.import_model")
@@ -127,6 +111,8 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         name='替换为', default='_', maxlen=1,
         description='留空则删除额外禁用字符')
 
+    bridge_model_library: bpy.props.StringProperty(name="桥烘焙模型库（可选）",subtype='DIR_PATH',
+        description="旧工程丢失原路径时，也在这个目录及子目录按角色名找 PMX/PMD，并核对骨架；不要选择整个磁盘")
     default_pmx_import_preset: bpy.props.EnumProperty(
         name="Default PMX Import Operator Preset",
         description="Default preset to use for PMX import operations",
@@ -142,7 +128,7 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
                ('30', '30 fps', '默认使用 30 fps 动作时间轴'),
                ('60', '60 fps', '默认使用 60 fps 动作时间轴')])
     default_vmd_60_import_preset: bpy.props.EnumProperty(
-        name='60 fps VMD 导入预设', description='在 60 fps 模式中自动使用的动作导入设置', default=0,
+        name='60 fps 动作与表情预设', description='在 60 fps 模式中自动使用的动作导入设置', default=0,
         items=lambda self, context: get_preset_items_for_operator('mmd_tools.import_vmd', 'mmd_tools.import_vmd@60'),
         get=preset_store.callbacks('mmd_tools.import_vmd', 'default_vmd_60_import_preset', 'mmd_tools.import_vmd@60')[0],
         set=preset_store.callbacks('mmd_tools.import_vmd', 'default_vmd_60_import_preset', 'mmd_tools.import_vmd@60')[1])
@@ -173,6 +159,11 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         name="默认 VMD 镜头预设", items=get_vmd_camera_preset_items, default=0,
         get=preset_store.callbacks('mmd_tools.import_vmd_camera', 'default_vmd_camera_import_preset')[0],
         set=preset_store.callbacks('mmd_tools.import_vmd_camera', 'default_vmd_camera_import_preset')[1])
+
+    default_vmd_camera_60_import_preset: bpy.props.EnumProperty(
+        name="60 fps 镜头预设", items=get_vmd_camera_preset_items, default=0,
+        get=preset_store.callbacks(preset_store.CAMERA,'camera60',preset_store.CAMERA+'@60')[0],
+        set=preset_store.callbacks(preset_store.CAMERA,'camera60',preset_store.CAMERA+'@60')[1])
 
     default_pmx_export_preset: bpy.props.EnumProperty(
         name="Default PMX Export Operator Preset",
@@ -214,6 +205,7 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         layout.prop(self, 'enable_mmd_drag_drop')
         layout.prop(self, "shared_toon_folder")
         layout.prop(self, "base_texture_folder")
+        layout.prop(self,"bridge_model_library")
         layout.prop(self, "dictionary_folder")
 
 
@@ -223,11 +215,15 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
         layout.prop(self, "default_pmx_export_preset", text="PMX 导出")
         layout.label(text="你的工程帧率偏好（VMD 导入）")
         layout.prop(self, "vmd_frame_preference", expand=True)
-        layout.prop(self, "default_vmd_import_preset", text="30 fps VMD 导入预设")
-        layout.prop(self, "default_vmd_60_import_preset", text="60 fps VMD 导入预设")
+        layout.prop(self, "default_vmd_import_preset", text="30 fps 动作与表情预设")
+        layout.prop(self, "default_vmd_60_import_preset", text="60 fps 动作与表情预设")
+        layout.prop(self, "default_vmd_camera_import_preset", text="30 fps 镜头预设")
+        layout.prop(self, "default_vmd_camera_60_import_preset", text="60 fps 镜头预设")
         layout.prop(self, "default_vmd_export_preset", text="VMD 导出")
         layout.prop(self, "default_vpd_import_preset", text="VPD 导入")
         layout.prop(self, "default_vpd_export_preset", text="VPD 导出")
+
+        layout.operator('mmd_tools.recover_legacy_presets', icon='RECOVER_LAST')
 
         box = layout.box()
         box.label(text='模型调试：骨骼名称')

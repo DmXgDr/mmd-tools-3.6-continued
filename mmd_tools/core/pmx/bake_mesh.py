@@ -38,7 +38,7 @@ def name_private_copy(path):
                 out.write(memoryview(data)[end:])
 
 
-def physics_only(path):
+def physics_only(path, inspect=None):
     """Keep the exact bone, IK, group/bone morph, display, rigid and joint records."""
     data = path.read_bytes()
     named = _named_header(data)
@@ -57,8 +57,9 @@ def physics_only(path):
                   h.bone_index_size, h.morph_index_size, h.rigid_index_size)
         if any(width not in (1, 2, 4) for width in widths) or h.additional_uvs > 4:
             return None
-        for _ in range(4):
-            stream.readStr()
+        titles = [stream.readStr() for _ in range(4)]
+        if inspect is not None:
+            inspect.update(title=titles[0], bones=[], spans=[], ends=[], bone_width=h.bone_index_size, rigids=[], joints=[], codec=h.encoding.charset)
         geometry = stream.tell()
         verts = stream.readCount()
         at = stream.tell()
@@ -84,7 +85,13 @@ def physics_only(path):
         if not bone_count:
             raise IncompatiblePhysics('模型没有可烘焙的骨骼')
         for _ in range(bone_count):
-            Bone().load(stream)
+            pos = stream.tell()
+            item = Bone()
+            item.load(stream)
+            if inspect is not None:
+                inspect['bones'].append(item)
+                inspect['ends'].append(len(named[0])+geometry-named[1]+16+stream.tell()-bones)
+                inspect['spans'].append(len(named[0])+geometry-named[1]+16+pos-bones)
         morph_count = stream.readCount()
         output = bytearray(named[0])
         output.extend(view[named[1]:geometry])
@@ -120,10 +127,15 @@ def physics_only(path):
         tail = stream.tell()
         for section in (Display, Rigid):
             for _ in range(stream.readCount()):
-                section().load(stream)
+                item = section()
+                item.load(stream)
+                if inspect is not None and section is Rigid:
+                    inspect['rigids'].append(item)
         for _ in range(stream.readCount()):
             joint = Joint()
             joint.load(stream)
+            if inspect is not None:
+                inspect['joints'].append(joint)
             if joint.mode:
                 unsupported.add('扩展关节（类型 %d）' % joint.mode)
         output.extend(view[tail:stream.tell()])

@@ -3,7 +3,7 @@
 bl_info = {
     "name": "MMD Tools 3.6 续更版",
     "author": "sugiany / UuuNyaa / rintrint / MMD Tools 贡献者 / 晓光忆时",
-    "version": (3, 1, 1),
+    "version": (3, 1, 2),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > MMD Tools Panel",
     "description": "MMD Tools 3.1 · 分类导入 VMD、MMDBridge 一键烘焙、MMD-Station仿mmd本体物理（实验性）",
@@ -14,7 +14,7 @@ bl_info = {
     "category": "Object",
 }
 
-ENHANCED_RELEASE = "3.1.1"
+ENHANCED_RELEASE = "3.1.2"
 
 # The release version is independent of the existing model-data compatibility
 # marker. Keep the latter stable for previously saved models and integrations.

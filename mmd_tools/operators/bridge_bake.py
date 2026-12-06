@@ -18,9 +18,10 @@ from ..core.model import Model
 from ..core.vmd.importer import VMDImporter
 from ..core.vmd.bridge_timing import bake_motion_file, output_sample_rate
 from . import vmd_profiles
-from . import timeline_physics
+from . import timeline_physics, bridge_model
 
 _job = None
+_pending_model = None
 _message = ''
 _message_root = None
 _last_file_bake = None
@@ -87,9 +88,11 @@ def settings(operator):
     return {name: getattr(operator, name) for name in _options if getattr(operator, name) not in ('', None)}
 
 
-def remember_source(root, path, operator):
+def remember_source(root, path, operator, target_60):
     root.mmd_root.bridge_motion = os.path.abspath(path)
     options = settings(operator)
+    # Store the actual key spacing, not the role preset's requested spacing.
+    options['convert_to_60fps'] = target_60
     if operator.bridge_result_file and operator.bridge_frame_origin>=0:
         options['bridge_frame_origin'] = operator.bridge_frame_origin
     # A subsequent sidebar bake must not import a second copy of the soundtrack.
@@ -105,7 +108,7 @@ def remember_source(root, path, operator):
             if key in root:
                 del root[key]
     root['_bridge_origin'] = (operator.bridge_frame_origin if operator.bridge_result_file and operator.bridge_frame_origin>=0 else
-                              (operator.margin + 1) * (2 if operator.convert_to_60fps else 1))
+                              (operator.margin + 1) * (2 if target_60 else 1))
 
 
 def signature(root, watched=None):
@@ -222,7 +225,7 @@ def start_import(context, path, operator):
     options.pop('motion_audio_choice', None)
     if root not in context.selected_objects:
         options['import_motion_audio'] = False
-    start(context, root, path, options, targets=list(vmd_profiles.selection_for(context, 'MOTION')))
+    return start_or_choose(context, root, path, options, targets=list(vmd_profiles.selection_for(context, 'MOTION')))
 
 
 def source_path(value, extensions, label):
@@ -459,7 +462,118 @@ def _check_local_physics(root):
         raise ValueError('请先结束该角色的本地物理预览，或等待本地烘焙完成')
 
 
-def start(context, root, path, options, from_sidebar=False, targets=None):
+def _rig_key(root):
+    return tuple((b.name,bridge_model.key(b),b.parent.name if b.parent else '',tuple(b.bone.head_local))
+                 for b in bridge_model.bones(root))
+
+
+def pending_model():
+    return _pending_model is not None
+
+
+def start_or_choose(context,root,path,options,from_sidebar=False,targets=None):
+    global _pending_model
+    if _pending_model:raise ValueError('请先完成或取消上一次原模型选择')
+    try:
+        start(context,root,path,options,from_sidebar,targets)
+        return True
+    except bridge_model.NeedModel as error:
+        if bpy.app.background:raise
+        import uuid
+        _pending_model=dict(token=uuid.uuid4().hex,root=root,scene=context.scene,layer=context.view_layer,
+                            motion=path,options=dict(options),sidebar=from_sidebar,targets=list(targets or [root]),
+                            before=signature(root),rig_key=_rig_key(root),reason=str(error),project=bpy.data.filepath,
+                            fps=(context.scene.render.fps,context.scene.render.fps_base))
+        _schedule_picker()
+        return False
+
+
+def _schedule_picker():
+    # Open only after the VMD popup / file browser has finished its own EXEC.
+    # No nested FILE_PATH widget, and no brittle dependency on active_operator.
+    if not bpy.app.timers.is_registered(_open_picker):
+        bpy.app.timers.register(_open_picker,first_interval=.12)
+
+
+def _check_request(ctx,p):
+    root=p['root']
+    if (bpy.data.filepath!=p['project'] or ctx.scene!=p['scene'] or ctx.view_layer!=p['layer']
+        or not ctx.view_layer.objects.get(root.name) or signature(root)!=p['before'] or _rig_key(root)!=p['rig_key']
+        or (ctx.scene.render.fps,ctx.scene.render.fps_base)!=p['fps']
+        or any(ctx.view_layer.objects.get(o.name)!=o or Model.findRoot(o)!=root for o in p['targets'])):
+        raise ValueError('工程、角色或动作已改变，本次导入已取消')
+
+
+def _open_picker():
+    global _pending_model,_message
+    p=_pending_model
+    if not p:return
+    try:
+        for w in bpy.context.window_manager.windows:
+            if w.scene!=p['scene'] or w.view_layer!=p['layer']:continue
+            area=next((a for a in w.screen.areas if a.type=='VIEW_3D'),None)
+            if not area:continue
+            region=next(q for q in area.regions if q.type=='WINDOW')
+            with bpy.context.temp_override(window=w,area=area,region=region):
+                _check_request(bpy.context,p)
+                result=bpy.ops.mmd_tools.bridge_pick_source('INVOKE_DEFAULT',token=p['token'])
+                if 'RUNNING_MODAL' not in result:raise ValueError('无法打开模型选择窗口')
+            return
+        raise ValueError('原工程窗口已关闭，本次导入已取消')
+    except Exception as e:
+        _pending_model=None;_message=str(e);redraw()
+
+
+class BridgePickSource(bpy.types.Operator):
+    bl_idname='mmd_tools.bridge_pick_source'
+    bl_label='选择原模型并继续烘焙'
+    bl_options={'INTERNAL'}
+    token:bpy.props.StringProperty(options={'HIDDEN','SKIP_SAVE'})
+    filepath:bpy.props.StringProperty(subtype='FILE_PATH',options={'HIDDEN','SKIP_SAVE'})
+    filter_glob:bpy.props.StringProperty(default='*.pmx;*.pmd',options={'HIDDEN'})
+    def invoke(self,context,event):
+        p=_pending_model
+        if not p or self.token!=p['token']:return {'CANCELLED'}
+        folder=p['root'].get('import_folder') or os.path.dirname(bpy.data.filepath)
+        if folder:self.filepath=bpy.path.abspath(folder)+os.sep
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+    def draw(self,context):
+        p=_pending_model
+        if p:
+            from unicodedata import east_asian_width
+            width=max(12,min(38,int(context.region.width/max(context.preferences.system.ui_scale,0.5)/8)-6))
+            for line in p['reason'].split('；'):
+                title,sep,detail=line.partition('：')
+                for paragraph in (title+('：' if sep else ''), *detail.split('、')):
+                    row='';units=0
+                    for char in paragraph:
+                        step=2 if east_asian_width(char) in 'WF' else 1
+                        if units+step>width and row:
+                            self.layout.label(text=row);row='';units=0
+                        row+=char;units+=step
+                    if row:self.layout.label(text=row)
+            self.layout.label(text='已保留本次动作和导入设置。')
+            self.layout.label(text='选好模型后直接继续，不必再拖入 VMD。')
+    def execute(self,context):
+        global _pending_model,_message
+        p=_pending_model
+        if not p or self.token!=p['token']:return {'CANCELLED'}
+        try:
+            _check_request(context,p)
+            start(context,p['root'],p['motion'],p['options'],p['sidebar'],p['targets'],self.filepath)
+        except bridge_model.NeedModel as e:
+            p['reason']=str(e);self.report({'WARNING'},str(e));_schedule_picker();return {'CANCELLED'}
+        except Exception as e:
+            _pending_model=None;_message=str(e);self.report({'ERROR'},str(e));return {'CANCELLED'}
+        _pending_model=None;return {'FINISHED'}
+    def cancel(self,context):
+        global _pending_model,_message
+        if _pending_model and self.token==_pending_model['token']:
+            _pending_model=None;_message='已取消选择原模型，未导入动作';redraw()
+
+
+def start(context, root, path, options, from_sidebar=False, targets=None, explicit_model=None):
     global _job, _message, _message_root
     if not supported():
         raise ValueError('MMDBridge 需要 64 位 Windows')
@@ -468,7 +582,6 @@ def start(context, root, path, options, from_sidebar=False, targets=None):
     if not root or not Model(root).armature():
         raise ValueError('请选择含骨架的 MMD 角色')
     _check_local_physics(root)
-    model = source_path(root.mmd_root.bridge_model, {'.pmd', '.pmx'}, '原模型 PMX / PMD')
     rig = Model(root)
     targets = targets or [root]
     before = signature(root)
@@ -493,6 +606,20 @@ def start(context, root, path, options, from_sidebar=False, targets=None):
         raise ValueError('安装包缺少 Blender Python 或内置 MMDBridge 运行包')
     folder = Path(tempfile.mkdtemp(prefix='mmdtools-bridge-'))
     try:
+        choice=bridge_model.resolve(root,folder,explicit_model)
+        model_export=None
+        aliases={}
+        wire=bridge_model.wire_names(root,choice)
+        options.pop('bridge_name_map',None)
+        if wire:options['bridge_name_map']=json.dumps(wire,ensure_ascii=False)
+        if choice.path:
+            model,aliases=bridge_model.prepare(choice,folder,wire)
+        else:
+            aliases=bridge_model.source_aliases(choice)
+            model=folder/'scene-model.pmx'
+            model_export=dict(root=root.name,scene=context.scene.name,layer=context.view_layer.name,
+                              scale=(choice.info or {}).get('matched_scale') or root.get('mmd932_import_scale',root.empty_display_size*.2))
+            bpy.data.libraries.write(str(folder/'scene.blend'),{context.scene},path_remap='ABSOLUTE')
         fallback = bpy.utils.user_resource('DATAFILES', path='MMDBridge/VMD', create=True)
         if not motion:
             motion = Path(fallback)/'当前动作.vmd'
@@ -504,7 +631,7 @@ def start(context, root, path, options, from_sidebar=False, targets=None):
         if edited:
             source_rate = 60
             input_path = folder/'edited.vmd'
-            bpy.data.libraries.write(str(folder/'scene.blend'),{context.scene},path_remap='ABSOLUTE')
+            if not model_export:bpy.data.libraries.write(str(folder/'scene.blend'),{context.scene},path_remap='ABSOLUTE')
             previous = json.loads(root.get('_bridge_import_options', '{}'))
             input_fps = (60 if previous['convert_to_60fps'] else 30) if 'convert_to_60fps' in previous else action_fps
             origin = root.get('_bridge_origin', 1)
@@ -527,14 +654,22 @@ def start(context, root, path, options, from_sidebar=False, targets=None):
             input_path, source_rate, retained = Path(cached), 60, cached
             tail = max(0, tail-root.get('_bridge_cached_tail_credit',0))
         if not edited:
+            from .bridge_motion_names import normalize
+            input_path=normalize(input_path,folder,rig,aliases,options,wire)
+            options['bone_mapper']='PMX'
             from .fileio import vmd_bone_mapper
             mapper = vmd_bone_mapper(options.get('bone_mapper','PMX'), options.get('rename_bones',True),
                                      options.get('use_underscore',False), options.get('dictionary',''))
+            if wire:
+                from .fileio import bridge_wire_mapper
+                mapper=bridge_wire_mapper(wire)
             check = VMDImporter(str(input_path), bone_mapper=mapper, use_mirror=options.get('use_mirror',False),
                                 match_only=True, sections={'bone'})
             if not check.has_data_for(rig.armature(), match_names=True):
                 raise ValueError('原 VMD 中没有匹配该角色的骨骼动作')
-        request = dict(model=str(model), motion=str(motion), input=str(input_path), source_rate=source_rate,
+        request = dict(model=str(model), model_export=model_export, name_map=wire,
+                       model_stem=choice.path.stem if choice.path else bpy.path.clean_name(root.name),
+                       model_title=choice.info['title'] if choice.path else (root.mmd_root.name or root.name), motion=str(motion), input=str(input_path), source_rate=source_rate,
                        rate=rate, tail=tail, preroll=root.mmd_root.bridge_preroll,
                        include_morphs=root in targets,
                        parent=os.getpid(), fallback=fallback, blender=bpy.app.binary_path, edit=edit_request)
@@ -556,12 +691,17 @@ def start(context, root, path, options, from_sidebar=False, targets=None):
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    _job = dict(process=process, folder=folder, root=root, scene=context.scene,
+    _job = dict(rig_key=_rig_key(root),process=process, folder=folder, root=root, scene=context.scene,
                 view_layer=context.view_layer, before=before, options=options, motion=str(motion),
                 scene_fps=(context.scene.render.fps, context.scene.render.fps_base),
                 recipe=dict(cache=retained, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
                             targets=[obj.name for obj in targets]),
                 targets=targets, source_kind=source_kind, source=source)
+    if choice.path:
+        try:
+            root.mmd_root.bridge_model=str(choice.path)
+            bridge_model.memory(root,choice.path)
+        except (RuntimeError,ReferenceError):pass
     _message_root = root
     _message = {'current':'正在导出当前角色动作', 'cache':'正在使用上次导出的编辑动作', 'file':'正在读取角色 VMD'}[source_kind]
     if not bpy.app.timers.is_registered(tick):
@@ -594,6 +734,7 @@ def apply_result(context, root, path, source, options, targets=None):
                 'bridge_cut_source_rate', 'bridge_nla_at', 'bridge_frame_origin'):
         if key not in options and key not in {'dictionary', 'motion_audio_choice'}:
             options[key] = defaults[key].default
+    options.setdefault('bridge_name_map','')
     if options['bone_mapper'] == 'RENAMED_BONES':
         options.setdefault('dictionary', 'DISABLED')
     if options['use_pose_mode']:
@@ -723,7 +864,7 @@ def tick():
             if fps_changed:
                 _message = '场景帧率已更改，VMD 已保存，可手动载入'
             elif (bpy.context.scene != scene or bpy.context.view_layer != job['view_layer']
-                    or signature(root) != job['before']):
+                    or signature(root) != job['before'] or _rig_key(root)!=job['rig_key']):
                 _message = '工程或动作已更改，VMD 已保存，可手动载入'
             else:
                 apply_result(bpy.context, root, path, job['motion'], job['options'], job['targets'])
@@ -755,6 +896,9 @@ def tick():
 @persistent
 def shutdown(*_):
     global _job, _message, _message_root, _last_file_bake
+    global _pending_model
+    _pending_model=None
+    if bpy.app.timers.is_registered(_open_picker):bpy.app.timers.unregister(_open_picker)
     _last_file_bake = None
     _clear_previews()
     if _job:
@@ -820,7 +964,7 @@ class BridgeBake(bpy.types.Operator):
             options.setdefault('update_scene_settings', False)
             options['bridge_source_rate'] = root.mmd_root.bridge_input_rate
             targets = [obj for obj in vmd_profiles.selection_for(context, 'MOTION') if Model.findRoot(obj) == root]
-            start(context, root, root.mmd_root.bridge_motion, options, from_sidebar=True, targets=targets)
+            start_or_choose(context, root, root.mmd_root.bridge_motion, options, from_sidebar=True, targets=targets)
         except Exception as error:
             context.window_manager.mmd_tools_bridge_show_settings = True
             self.report({'ERROR'}, str(error))
@@ -919,8 +1063,6 @@ def draw(layout, context):
     wm = context.window_manager
     expanded = wm.mmd_tools_bridge_show_settings
     box.label(text='角色物理烘焙', icon='PHYSICS')
-    if not props.bridge_model:
-        box.prop(props, 'bridge_model', text='选择原模型')
     source = _preview_input(root)
     icon = {'checking': 'TIME', 'unavailable': 'INFO'}.get(source.kind, 'ACTION')
     box.label(text=source.title, icon=icon)
@@ -930,7 +1072,7 @@ def draw(layout, context):
     box.label(text=import_rate_summary(use_60fps, bake_setting=props.bridge_rate), icon='TIME')
     bake = box.row()
     bake.scale_y = 1.15
-    bake.enabled = bool(props.bridge_model) and source.kind in {'file', 'current', 'cache'}
+    bake.enabled = not pending_model() and source.kind in {'file', 'current', 'cache'}
     bake.operator(BridgeBake.bl_idname, icon='MOD_PHYSICS')
 
     pending = root.get('_bridge_pending_load') and root.get('_bridge_last_file')
@@ -946,8 +1088,6 @@ def draw(layout, context):
              icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
     if expanded:
         settings = box.column(align=True)
-        if props.bridge_model:
-            settings.prop(props, 'bridge_model', text='模型')
         settings.prop(props, 'bridge_motion', text='动作')
         if source.kind not in {'current', 'cache'}:
             settings.prop(props, 'bridge_input_rate', text='原 VMD 帧率')

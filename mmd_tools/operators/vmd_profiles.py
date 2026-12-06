@@ -43,6 +43,20 @@ def selection_channels(context):
     return {track for obj in context.selected_objects for track in capabilities(obj)}
 
 
+def preview_channels(context, requested='AUTO'):
+    """Before the file is known, describe the selected receivers, not a fictitious VMD."""
+    channels = selection_channels(context)
+    if not channels and fallback_camera(context):
+        channels = {'camera'}
+    if requested != 'AUTO':
+        channels &= TRACKS[requested]
+    profiles = set(modes(channels))
+    # A character has one combined motion+face panel, not two import buttons.
+    if 'MOTION' in profiles and 'MORPH' in profiles:
+        profiles.remove('MORPH')
+    return profiles, channels
+
+
 def route(context, path, requested='AUTO', *, strict=False):
     sections = file_sections(path, strict=strict)
     available = selection_channels(context) & sections
@@ -92,11 +106,52 @@ def import_channels(context, paths, requested='AUTO'):
     return profiles, channels
 
 
-def unmatched_message(context, paths):
-    sections = set().union(*(file_sections(path) for path in paths))
-    if 'camera' in sections and not selection_for(context, 'CAMERA'):
-        return '检测到镜头 VMD，请设置当前场景的活动相机，或选中要导入的相机'
-    return 'VMD 中没有可导入当前对象的轨道'
+def mismatch_lines(context, path, requested='AUTO'):
+    """Name the file first, then the receiver or the next useful action."""
+    try:
+        tracks = file_sections(path, strict=True)
+    except ValueError:
+        return ('无法读取这个 VMD 文件。', '请检查文件是否完整，或重新导出。')
+    if not tracks:
+        return ('这个 VMD 没有关键帧。', '请选择含有动作、表情或镜头的文件。')
+    if tracks == {'shadow'}:
+        return ('这个 VMD 只有自阴影关键帧。', '此导入器不支持自阴影动画。')
+    caps = selection_channels(context)
+    if requested != 'AUTO':
+        caps &= TRACKS[requested]
+    camera = 'camera' in tracks
+    lamp = 'lamp' in tracks
+    bone = bool(tracks & {'bone','property'})
+    face = 'morph' in tracks
+    if bone or face:
+        title = '模型动作文件' if bone else '模型表情文件'
+        help_ = ('请选中角色、角色网格或骨架。' if bone else
+                 '请选中角色、角色网格或 .placeholder。')
+        if not camera and not lamp:
+            if 'camera' in caps or requested == 'CAMERA':
+                return ('你导入的是'+title+'，不是镜头动作。',help_)
+            if 'lamp' in caps:
+                return ('你导入的是'+title+'，不是灯光动画。',help_)
+            if bone and not face and 'morph' in caps:
+                return ('这个文件是模型动作，不含表情。',help_)
+            if face and not bone and 'bone' in caps:
+                return ('这个文件是模型表情，不含骨骼动作。',help_)
+            return ('你导入的是'+title+'。',help_)
+    if camera and lamp:
+        return ('这个文件含有镜头和灯光动画。','请选中相机或灯光，再导入。')
+    if camera:
+        if 'lamp' in caps:return ('这个文件是镜头动作，不是灯光动画。','请选中相机，再导入。')
+        return ('你导入的是镜头动作文件。','请选中相机，或设置场景的活动相机。')
+    if lamp:
+        return ('这个文件是灯光动画，不是镜头动作。' if 'camera' in caps else '你导入的是灯光动画文件。',
+                '请选中灯光，再导入。')
+    return ('这个 VMD 不含可导入的动画。','请检查导出时勾选的内容。')
+
+
+def unmatched_message(context, paths, requested='AUTO'):
+    import os
+    return '；'.join((os.path.basename(p)+'：' if len(paths)>1 else '')+
+                    ''.join(mismatch_lines(context,p,requested)) for p in paths)
 
 
 def preferred_fps(context):
@@ -105,6 +160,15 @@ def preferred_fps(context):
     if pref == 'SCENE':
         return 60 if auto_scene_setup.is_60_fps(context.scene) else 30
     return int(pref)
+
+
+def batch_timeline_60(context, modes, role, camera):
+    """One destination clock per import. The two *source* rates remain independent."""
+    if 'CAMERA' not in modes:
+        return role.convert_to_60fps
+    if not (modes & {'MOTION', 'MORPH'}) or camera.convert_to_60fps == role.convert_to_60fps:
+        return camera.convert_to_60fps
+    return preferred_fps(context) == 60
 
 
 def default_preset(operator, context):

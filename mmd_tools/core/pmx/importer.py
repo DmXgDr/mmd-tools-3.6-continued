@@ -83,6 +83,7 @@ class PMXImporter:
         root['import_folder'] = os.path.dirname(pmxModel.filepath)
         mmd_root.bridge_model = os.path.abspath(pmxModel.filepath)
         root['mmd932_import_scale'] = self.__scale
+        root['_bridge_physics_counts'] = [len(pmxModel.rigids), len(pmxModel.joints)]
 
         txt = bpy.data.texts.new(obj_name)
         txt.from_string(pmxModel.comment.replace('\r', ''))
@@ -895,6 +896,8 @@ class PMXImporter:
                     bpy.data.collections.remove(col)
             raise
         root['mmd932_import_scale'] = self.__scale
+        from ..bridge_physics_profile import record_import
+        record_import(root,self.__model,self.__boneTable,self.__scale)
         return len(self.__model.rigids), len(self.__model.joints)
 
     def execute(self, **args):
@@ -977,6 +980,15 @@ class PMXImporter:
         FnModel.change_mmd_ik_loop_factor(self.__root, args.get('ik_loop_factor', 1))
         #bpy.context.scene.gravity[2] = -9.81 * 10 * self.__scale
         self.__targetScene.active_object = self.__root
+        if 'ARMATURE' in types:
+            from ..bridge_bones import remember
+            try:
+                remember(self.__root,self.__model,self.__boneTable)
+            except (AttributeError,KeyError,ValueError,IndexError,RuntimeError,TypeError):
+                logging.warning('Cannot record bridge bone import baseline',exc_info=True)
+        if 'PHYSICS' in types:
+            from ..bridge_physics_profile import record_import
+            record_import(self.__root,self.__model,self.__boneTable,self.__scale)
 
         logging.info(' Finished importing the model in %f seconds.', time.time() - start_time)
         logging.info('----------------------------------------')

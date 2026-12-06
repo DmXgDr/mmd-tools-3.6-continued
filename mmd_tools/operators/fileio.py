@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 
 from bpy.app.translations import pgettext_iface as iface_
-import ast
 import gc
 import logging
 import re
@@ -32,6 +31,7 @@ import mmd_tools.core.vpd.exporter as vpd_exporter
 import mmd_tools.core.model as mmd_model
 from mmd_tools.core import pmx, pmd
 from . import vmd_profiles
+from .. import preset_ui
 
 
 
@@ -77,200 +77,27 @@ def get_addon_package_name():
         pass
     return current_package
 
-def get_preset_directories(operator_bl_idname):
-    """Get preset directories for an operator"""
-    if operator_bl_idname.startswith("mmd_tools_drop."):
-        operator_bl_idname = operator_bl_idname.replace("mmd_tools_drop.", "mmd_tools.", 1)
-    preset_dirs = []
-
-    try:
-        # Try the official API first
-        official_dirs = bpy.utils.preset_paths(operator_bl_idname)
-        preset_dirs.extend(official_dirs)
-
-        preset_dirs.extend(bpy.utils.preset_paths("operator/" + operator_bl_idname))
-        # Add manual preset paths as fallback
-        scripts_dir = bpy.utils.user_resource("SCRIPTS")
-        config_dir = bpy.utils.user_resource("CONFIG")
-
-        manual_preset_paths = [
-            os.path.join(scripts_dir, "presets", "operator", operator_bl_idname),
-            os.path.join(config_dir, "presets", "operator", operator_bl_idname),
-        ]
-
-        if operator_bl_idname in {"mmd_tools.import_model", "mmd_tools.import_vmd", "mmd_tools.import_vmd_morph",
-                                  "mmd_tools.import_vmd_camera", "mmd_tools.import_vpd"}:
-            alias = operator_bl_idname.replace("mmd_tools.", "mmd_tools_drop.", 1)
-            manual_preset_paths.extend(bpy.utils.preset_paths("operator/" + alias))
-        for path in manual_preset_paths:
-            if os.path.exists(path) and path not in preset_dirs:
-                preset_dirs.append(path)
-
-    except Exception:
-        pass
-
-    return preset_dirs
-
-def _parse_preset_literal(node):
-    """Parse a literal value node from an operator preset file's AST."""
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, ast.Tuple):
-        return tuple(_parse_preset_literal(element) for element in node.elts)
-    if isinstance(node, ast.List):
-        return [_parse_preset_literal(element) for element in node.elts]
-    if isinstance(node, ast.Set):
-        return {_parse_preset_literal(element) for element in node.elts}
-    if isinstance(node, ast.Dict):
-        return {_parse_preset_literal(key): _parse_preset_literal(value) for key, value in zip(node.keys, node.values, strict=False)}
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = _parse_preset_literal(node.operand)
-        return +operand if isinstance(node.op, ast.UAdd) else -operand
-    raise ValueError(f"Unsupported preset value: {type(node).__name__}")
-
-def apply_operator_preset(operator, preset_name, slot=None, operator_id=None):
-    """Apply a saved preset to an operator instance"""
-    if not preset_name:
-        return False
-
-    try:
-        from .. import preset_store
-        if operator_id is None:
-            operator_id = operator.__class__.bl_idname.replace('mmd_tools_drop.', 'mmd_tools.', 1)
-        # An operator property update receives OperatorProperties in Blender 3.6.
-        properties = getattr(operator, 'properties', operator)
-        preset_code = preset_store.source(operator_id, preset_name, slot)
-        if preset_code is None:
-            return False
-
-        # Apply the preset by parsing its assignments instead of executing it.
-        # Blender operator preset files only contain literal assignments of the
-        # form `op.<property> = <literal>`, so they can be applied safely without
-        # exec by reading those assignments from the AST.
-        try:
-            tree = ast.parse(preset_code, filename=preset_name + '.py', mode="exec")
-            applied = 0
-            for node in tree.body:
-                if not isinstance(node, ast.Assign):
-                    continue
-                targets = [t for t in node.targets if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'op']
-                if not targets:
-                    continue
-                try:
-                    value = _parse_preset_literal(node.value)
-                except ValueError:
-                    continue
-                for target in targets:
-                    prop = properties.bl_rna.properties.get(target.attr)
-                    if prop is None or prop.is_readonly or prop.is_hidden or prop.type in {'POINTER', 'COLLECTION'}:
-                        continue
-                    if target.attr in {'filepath', 'directory', 'filter_glob'}:
-                        continue
-                    try:
-                        setattr(operator, target.attr, value)
-                        applied += 1
-                    except (TypeError, ValueError):
-                        # Presets may contain retired options/dictionary entries.
-                        # One incompatible field must not suppress later fields.
-                        continue
-            if applied and preset_store.records().get(slot or operator_id, {}).get('name') == preset_name:
-                preset_store.save(slot or operator_id, preset_name, preset_code)
-            return bool(applied)
-
-        except Exception:
-            return False
-
-    except Exception:
-        return False
-
-def get_available_presets(operator_bl_idname):
-    """Get list of available presets for an operator"""
-    presets = []
-
-    try:
-        preset_dirs = get_preset_directories(operator_bl_idname)
-
-        for preset_dir in preset_dirs:
-            try:
-                for filename in os.listdir(preset_dir):
-                    if filename.endswith(".py"):
-                        preset_name = filename[:-3]  # Remove .py extension
-                        if preset_name not in presets:
-                            presets.append(preset_name)
-            except Exception:
-                continue
-
-        return sorted(presets)
-
-    except Exception:
-        return []
-
-def load_default_settings_from_preferences(operator, context, preset_property_name):
-    """Load default settings from preferences using preset"""
-    try:
-        addon_package = get_addon_package_name()
-        addon_prefs = context.preferences.addons.get(addon_package)
-
-        if not addon_prefs:
-            return False
-
-        prefs = addon_prefs.preferences
-
-        # Check if the preset property exists
-        if not hasattr(prefs, preset_property_name):
-            return False
-
-        # Apply preset if specified
-        preset_name = getattr(prefs, preset_property_name, "")
-        slot = 'mmd_tools.import_vmd@60' if preset_property_name == 'default_vmd_60_import_preset' else None
-        if preset_name and apply_operator_preset(operator, preset_name, slot):
-            return True
-
-        return False
-
-    except Exception:
-        return False
-
 def initialize_vmd_timing(operator, context, explicit=None):
     """Refresh the scene-dependent default on every INVOKE, not from history."""
     rate = vmd_profiles.preferred_fps(context)
-    operator.convert_to_60fps = (rate == 60) if explicit is None else explicit
+    if explicit is not None or not operator.timeline_rate_explicit:
+        operator.convert_to_60fps = (rate == 60) if explicit is None else explicit
 
 
 class PreferencesMixin:
-    """Mixin for operators that load default settings from preferences"""
-
-    _preferences_signature = None
-
     def load_preferences_on_invoke(self, context, preset_property_name):
-        """Session edits survive; a changed default preset takes effect immediately."""
-        from .. import preset_store
-        addon = context.preferences.addons.get(get_addon_package_name())
-        name = getattr(addon.preferences, preset_property_name, '__DEFAULT__') if addon else '__DEFAULT__'
-        operator_id = self.__class__.bl_idname.replace('mmd_tools_drop.', 'mmd_tools.', 1)
-        slot = 'mmd_tools.import_vmd@60' if preset_property_name == 'default_vmd_60_import_preset' else None
-        code = preset_store.source(operator_id, name, slot) if name != '__DEFAULT__' else None
-        signature = (preset_property_name, name, code)
-        previous = self.__class__.__dict__.get('_preferences_signature')
-        self._previous_preferences_signature = previous
-        if signature != previous:
-            if previous and (name == '__DEFAULT__' or previous[0] != preset_property_name):
-                for prop in self.properties.bl_rna.properties:
-                    if prop.identifier != 'rna_type' and not prop.is_readonly and not prop.is_hidden and not prop.is_skip_save and prop.type not in {'COLLECTION', 'POINTER'}:
-                        self.properties.property_unset(prop.identifier)
-            if name == '__DEFAULT__' or load_default_settings_from_preferences(self, context, preset_property_name):
-                self.__class__._preferences_signature = signature
+        preset_ui.begin(self,context,preset_property_name)
 
     def restore_preferences_on_cancel(self):
-        """Restore preferences state on cancel"""
-        self.__class__._preferences_signature = getattr(self, '_previous_preferences_signature', None)
+        preset_ui.finish(self,False)
 
 
+@preset_ui.managed
 class ImportPmx(Operator, ImportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.import_model'
     bl_label = 'Import Model File (.pmd, .pmx)'
     bl_description = 'Import model file(s) (.pmd, .pmx)'
-    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     files: bpy.props.CollectionProperty(type=OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
     directory: bpy.props.StringProperty(maxlen=1024, subtype='FILE_PATH', options={'HIDDEN', 'SKIP_SAVE'})
@@ -458,6 +285,14 @@ def vmd_bone_mapper(mode, rename_bones=True, use_underscore=False, dictionary=''
     return None
 
 
+def bridge_wire_mapper(names):
+    def mapper(arm):
+        table=makePmxBoneMap(arm)
+        table.update({alias:table[name] for alias,name in names.items() if name in table})
+        return table
+    return mapper
+
+
 def _get_timeline_fps(properties):
     return 60 if properties.convert_to_60fps else 30
 
@@ -471,7 +306,7 @@ class VmdImport:
     bl_idname = 'mmd_tools.import_vmd'
     bl_label = 'Import VMD File (.vmd)'
     bl_description = 'Import a VMD file to selected objects (.vmd)'
-    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     filename_ext = '.vmd'
     filepath: bpy.props.StringProperty(subtype='FILE_PATH', options={'HIDDEN', 'SKIP_SAVE'})
@@ -483,6 +318,7 @@ class VmdImport:
         description='后台用 MMDBridge 烘焙衣裙、头发等物理，再将动作载入选定角色')
     bridge_show_settings: bpy.props.BoolProperty(
         name='烘焙设置', default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    bridge_name_map: bpy.props.StringProperty(options={'HIDDEN','SKIP_SAVE'})
     bridge_result_file: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     bridge_result_rate: bpy.props.IntProperty(default=30, options={'HIDDEN', 'SKIP_SAVE'})
     bridge_cut_source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -585,100 +421,127 @@ class VmdImport:
 
     @classmethod
     def poll(cls, context):
-        return bool(context.selected_objects or context.scene.camera)
+        return context.scene is not None
 
     def draw(self, context):
         layout = self.layout
         from . import bridge_bake
         paths = [bpy.path.abspath(p) for p in bridge_bake.selected_vmd_paths(context, self)
-                 if p and p.lower().endswith('.vmd')]
+                 if p and p.lower().endswith('.vmd') and os.path.isfile(bpy.path.abspath(p))]
         requested = vmd_profiles.operator_mode(self)
-        if not paths:
-            layout.label(text='选择 VMD 后显示对应的导入设置', icon='INFO')
-            return
-        modes, channels = vmd_profiles.import_channels(context, paths, requested)
-        if not modes:
-            layout.label(text=vmd_profiles.unmatched_message(context, paths), icon='INFO')
-            return
+        modes, channels = (vmd_profiles.import_channels(context, paths, requested) if paths
+                           else vmd_profiles.preview_channels(context, requested))
+        # Show no editable preset for a file that cannot be imported.
+        for path in paths:
+            if not vmd_profiles.route(context,path,requested):
+                if len(paths)>1:layout.label(text=os.path.basename(path),icon='FILE')
+                for i,line in enumerate(vmd_profiles.mismatch_lines(context,path,requested)):
+                    layout.label(text=line,icon='ERROR' if i==0 else 'BLANK1')
+        if paths and not modes:return
+        if not paths and not modes:
+            layout.label(text='请先选中角色或相机；以下为通用设置', icon='INFO')
+        camera_settings = preset_ui.CameraBank(self) if hasattr(self,'cam_bank_ready') else self
+        mixed = bool(paths and 'CAMERA' in modes and modes & {'MOTION','MORPH'})
+        common_60 = vmd_profiles.batch_timeline_60(context,modes,self,camera_settings) if mixed else None
+        will_update = self.update_scene_settings or camera_settings.update_scene_settings if mixed else None
+        if mixed and self.convert_to_60fps != camera_settings.convert_to_60fps:
+            layout.label(text=f'时间轴不同，本次统一按 {60 if common_60 else 30} fps 导入',icon='INFO')
+        for camera in (False,True):
+            selected_modes=modes & {'CAMERA'} if camera else modes-{'CAMERA'}
+            if not selected_modes and (modes or camera):continue
+            # Mixed batches retain both editable banks, applied per file.
+            bank=camera_settings if camera else self
+            preset_ui.bar(bank,context,preset_ui.lib.CAMERA if camera else preset_ui.lib.GENERAL)
+            tracks={'camera','lamp'} if camera else {'bone','property','morph'}
+            VmdImport.draw_settings(bank,context,layout,selected_modes,channels & tracks,paths,common_60,will_update)
+
+    def draw_settings(self,context,layout,modes,channels,paths,common_60=None,will_update=None):
+        target_60 = self.convert_to_60fps if common_60 is None else common_60
+        from . import bridge_bake
+        def prop(row,k,**kwargs):
+            if isinstance(self,preset_ui.CameraBank):row.prop(self.owner,self.field(k),**kwargs)
+            else:row.prop(self,k,**kwargs)
         label = '、'.join(vmd_profiles.LABELS[m] for m in vmd_profiles.LABELS if m in modes)
         allow_bone = 'bone' in channels
         allow_morph = 'morph' in channels
         title = '动作和表情' if modes == {'MOTION'} and allow_bone and allow_morph else label
-        layout.label(text='导入' + title + ' VMD')
+        layout.label(text=('导入' + title + ' VMD') if title else 'VMD 通用导入设置')
         if 'camera' in channels and not any('camera' in vmd_profiles.capabilities(o) for o in context.selected_objects):
             camera = context.scene.camera
             if camera:
                 layout.label(text='导入到活动相机：' + camera.name, icon='CAMERA_DATA')
         if allow_bone or channels.intersection({'camera', 'lamp'}):
-            layout.prop(self, 'scale')
-        layout.prop(self, 'margin')
-        target = bridge_bake.eligible_target(context, self, paths) if allow_bone else None
+            prop(layout, 'scale')
+        prop(layout, 'margin')
+        target = None
+        if allow_bone:
+            target = (bridge_bake.eligible_target(context, self, paths) if paths else
+                      bridge_bake.import_target(context) if bridge_bake.supported() else None)
         source = layout.row()
         source.label(text='原 VMD 帧率')
-        source.prop(self, 'bridge_source_rate', text='')
+        prop(source, 'bridge_source_rate', text='')
         timing = layout.row()
-        timing.label(text=(label if len(modes) == 1 else '导入') + '时间轴')
-        timing.prop(self, 'motion_timeline_fps', expand=True)
+        timing.label(text='预设时间轴' if common_60 is not None else (label if len(modes) == 1 else '导入') + '时间轴')
+        prop(timing, 'motion_timeline_fps', expand=True)
         if target:
-            layout.prop(self, 'bridge_bake')
+            prop(layout, 'bridge_bake')
         if target and self.bridge_bake:
             model = target.mmd_root
-            layout.label(text=bridge_bake.import_rate_summary(self.convert_to_60fps, bake_setting=model.bridge_rate))
-            layout.prop(self, 'bridge_show_settings', text='烘焙设置',
+            layout.label(text=bridge_bake.import_rate_summary(target_60, bake_setting=model.bridge_rate))
+            prop(layout, 'bridge_show_settings', text='烘焙设置',
                         icon='TRIA_DOWN' if self.bridge_show_settings else 'TRIA_RIGHT', emboss=False)
-            if self.bridge_show_settings or not model.bridge_model:
-                layout.prop(model, 'bridge_model', text='原模型文件')
             if self.bridge_show_settings:
                 layout.prop(model, 'bridge_rate')
                 layout.prop(model, 'bridge_preroll')
                 layout.prop(model, 'bridge_tail')
         else:
             source_rate = self.bridge_source_rate
-            layout.label(text=bridge_bake.import_rate_summary(self.convert_to_60fps, source_rate=source_rate))
-        if self.convert_to_60fps:
+            layout.label(text=bridge_bake.import_rate_summary(target_60, source_rate=source_rate))
+        if target_60:
             if 'camera' in channels and self.bridge_source_rate == '30':
-                layout.prop(self, 'repair_camera_cuts')
+                prop(layout, 'repair_camera_cuts')
             native_60_direct = (self.bridge_source_rate == '60'
                                 and not (target and self.bridge_bake))
             if not native_60_direct:
                 if allow_bone:
-                    layout.prop(self, 'repair_bone_cuts')
+                    prop(layout, 'repair_bone_cuts')
                 if allow_morph:
-                    layout.prop(self, 'repair_morph_cuts')
-        time_scale = 2 if self.convert_to_60fps else 1
+                    prop(layout, 'repair_morph_cuts')
+        time_scale = 2 if target_60 else 1
         start = (self.margin + 1) * time_scale
         if self.use_NLA:
             start += vmd_importer.nla_frame_offset(context.scene, time_scale)
         layout.label(text=f'VMD 第 0 帧导入位置：第 {start:.10g} 帧')
         from ..core.vmd.import_options import selected_model_roots
         if allow_bone and selected_model_roots(context):
-            layout.prop(self, 'import_motion_audio')
+            prop(layout, 'import_motion_audio')
             if self.import_motion_audio:
-                layout.prop(self, 'replace_motion_audio')
+                prop(layout, 'replace_motion_audio')
                 if self.replace_motion_audio:
                     layout.label(text='将替换当前场景所有声音条带', icon='INFO')
                 from ..audio_transfer import candidates, resolve_motion_audio, AudioError
-                files = candidates(self)
-                if len(files) > 1:layout.prop(self, 'motion_audio_choice')
-                try:
-                    audio = resolve_motion_audio(self)
-                    layout.label(text='音频：' + os.path.basename(audio) if audio else '未唯一匹配音频，将跳过音频、继续导入动作')
-                except AudioError:
-                    layout.label(text='同目录有多个音频，请选择。', icon='INFO')
-        layout.prop(self, 'use_NLA')
+                if paths:
+                    files = candidates(self, paths)
+                    if len(files) > 1:prop(layout, 'motion_audio_choice')
+                    try:
+                        audio = resolve_motion_audio(self, paths)
+                        layout.label(text='音频：' + os.path.basename(audio) if audio else '未唯一匹配音频，将跳过音频、继续导入动作')
+                    except AudioError:
+                        layout.label(text='同目录有多个音频，请选择。', icon='INFO')
+        prop(layout, 'use_NLA')
 
         if allow_bone:
-            layout.prop(self, 'bone_mapper')
+            prop(layout, 'bone_mapper')
             if self.bone_mapper == 'RENAMED_BONES':
-                layout.prop(self, 'rename_bones')
-                layout.prop(self, 'use_underscore')
-                layout.prop(self, 'dictionary')
-            layout.prop(self, 'use_pose_mode')
-        layout.prop(self, 'use_mirror', text='镜像' + label)
+                prop(layout, 'rename_bones')
+                prop(layout, 'use_underscore')
+                prop(layout, 'dictionary')
+            prop(layout, 'use_pose_mode')
+        prop(layout, 'use_mirror', text='镜像' + label)
 
-        target_fps = 60 if self.convert_to_60fps else 30
-        layout.prop(self, 'update_scene_settings', text=f'更新场景设置（{target_fps} fps）')
-        if not self.update_scene_settings:
+        target_fps = 60 if target_60 else 30
+        prop(layout, 'update_scene_settings', text=f'更新场景设置（{target_fps} fps）')
+        if not (self.update_scene_settings if will_update is None else will_update):
             render = context.scene.render
             scene_fps = render.fps / render.fps_base
             if abs(scene_fps - target_fps) > .0001:
@@ -696,7 +559,7 @@ class VmdImport:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         if not any(mode for _, mode in plans):
-            self.report({'WARNING'}, vmd_profiles.unmatched_message(context, paths))
+            self.report({'WARNING'}, vmd_profiles.unmatched_message(context, paths, requested))
             return {'CANCELLED'}
         if (self.bridge_bake and not self.bridge_result_file and len(plans) == 1 and plans[0][1] == 'MOTION'
                 and bridge_bake.eligible_target(context, self, paths)):
@@ -706,8 +569,8 @@ class VmdImport:
                     raise ValueError('一次请选择一个角色动作 VMD')
                 if not self.properties.is_property_set('convert_to_60fps'):
                     initialize_vmd_timing(self, context)
-                bridge_bake.start_import(context, paths[0], self)
-                self.report({'INFO'}, '已开始后台烘焙，可在 MMD 侧栏查看进度')
+                started=bridge_bake.start_import(context, paths[0], self)
+                self.report({'INFO'}, '已开始后台烘焙，可在 MMD 侧栏查看进度' if started else '请选择原模型，随后继续本次导入')
                 return {'FINISHED'}
             except Exception as error:
                 self.report({'ERROR'}, str(error))
@@ -739,8 +602,8 @@ class VmdImport:
         if result == {'FINISHED'}:
             # Commit removes retired strips. Compare future edits with the
             # finished animation, including the NLA state Blender actually kept.
-            for root, (source_path, composite) in pending_sources.items():
-                bridge_bake.remember_source(root, source_path, self)
+            for root, (source_path, composite, target_60) in pending_sources.items():
+                bridge_bake.remember_source(root, source_path, self, target_60)
                 root['_bridge_composite'] = composite
         return result
 
@@ -757,7 +620,18 @@ class VmdImport:
         bone_mapper = (vmd_bone_mapper(self.bone_mapper, self.rename_bones, self.use_underscore, self.dictionary)
                        if 'MOTION' in modes else None)
 
+        if self.bridge_result_file and self.bridge_name_map and 'MOTION' in modes:
+            import json
+            bone_mapper=bridge_wire_mapper(json.loads(self.bridge_name_map))
         imported_ends = []
+        # EXEC_DEFAULT callers can provide a single generic settings bank. Do
+        # not replace it with uninitialized cam_* defaults in that case.
+        separate_camera = getattr(self,'cam_bank_ready',False) or (
+            hasattr(self,'cam_bank_ready') and any(self.properties.is_property_set('cam_'+k,ghost=False)
+                                                  for k in preset_ui.CAM_FIELDS))
+        camera_settings = preset_ui.CameraBank(self) if separate_camera else self
+        target_60 = vmd_profiles.batch_timeline_60(context,modes,self,camera_settings)
+        update_scene = False
         retired_actions = set()
         motion_audio_paths = []
         motion_audio_start = None
@@ -765,8 +639,9 @@ class VmdImport:
         assigned_paths = {}
         for filepath, mode in plans:
             if mode is None:
-                self.report({'WARNING'}, '跳过不匹配的 VMD：' + os.path.basename(filepath))
+                self.report({'WARNING'}, '跳过 ' + os.path.basename(filepath) + '：' + ''.join(vmd_profiles.mismatch_lines(context,filepath,vmd_profiles.operator_mode(self))))
                 continue
+            settings = camera_settings if mode == 'CAMERA' else self
             start_time = time.time()
             tracks = vmd_profiles.file_sections(self.bridge_result_file or filepath)
             selected_objects = vmd_profiles.selection_for(context, mode)
@@ -808,22 +683,22 @@ class VmdImport:
                 filepath=self.bridge_result_file or filepath,
                 sections=sections,
                 nla_at=self.bridge_nla_at if self.bridge_result_file and self.bridge_nla_at!=-1048574 else None,
-                frame_origin=(self.bridge_frame_origin/(2 if self.convert_to_60fps else 1)
+                frame_origin=(self.bridge_frame_origin/(2 if target_60 else 1)
                               if self.bridge_result_file and self.bridge_frame_origin>=0 else None),
                 source_rate=(self.bridge_result_rate if self.bridge_result_file else
-                             int(self.bridge_source_rate)),
+                             int(settings.bridge_source_rate)),
                 cut_source_path=self.bridge_cut_source if self.bridge_result_file else None,
                 cut_source_rate=self.bridge_cut_source_rate,
-                scale=self.scale,
+                scale=settings.scale,
                 bone_mapper=bone_mapper,
                 use_pose_mode=self.use_pose_mode,
-                frame_margin=self.margin,
-                use_mirror=self.use_mirror,
-                use_NLA=self.use_NLA,
-                convert_to_60fps=self.convert_to_60fps,
-                repair_camera_cuts=self.convert_to_60fps and self.repair_camera_cuts and mode == 'CAMERA' and self.bridge_source_rate == '30',
-                repair_bone_cuts=self.convert_to_60fps and self.repair_bone_cuts and bool(bone_cut_targets),
-                repair_morph_cuts=self.convert_to_60fps and self.repair_morph_cuts and bool(morph_cut_targets),
+                frame_margin=settings.margin,
+                use_mirror=settings.use_mirror,
+                use_NLA=settings.use_NLA,
+                convert_to_60fps=target_60,
+                repair_camera_cuts=target_60 and settings.repair_camera_cuts and mode == 'CAMERA' and settings.bridge_source_rate == '30',
+                repair_bone_cuts=target_60 and self.repair_bone_cuts and bool(bone_cut_targets),
+                repair_morph_cuts=target_60 and self.repair_morph_cuts and bool(morph_cut_targets),
                 bone_cut_targets=bone_cut_targets,
                 morph_cut_targets=morph_cut_targets,
                 morph_blocked=morph_blocked,
@@ -884,6 +759,7 @@ class VmdImport:
                         assigned_paths.setdefault(assigned_root,set()).add(filepath)
             if importer.assigned_action_count:
                 imported_ends.append(importer.motion_end_frame)
+                update_scene |= settings.update_scene_settings
             retired_actions.update(importer.replaced_actions)
             if compatible_roots & audio_roots and importer.assigned_action_count:
                 motion_audio_paths.append(filepath)
@@ -895,7 +771,7 @@ class VmdImport:
                     root = mmd_model.Model.findRoot(arm)
                     if root:
                         motion_sources[root] = filepath
-            if self.convert_to_60fps and (self.repair_bone_cuts or self.repair_morph_cuts):
+            if target_60 and (self.repair_bone_cuts or self.repair_morph_cuts):
                 logging.info(' Motion cut repair: %s', importer.cut_repair_summary())
             logging.info(' Finished importing motion in %f seconds.', time.time() - start_time)
 
@@ -903,13 +779,16 @@ class VmdImport:
             if any(obj.type == 'EMPTY' and obj.mmd_type == 'CAMERA' for obj in selected_objects):
                 self.report({'WARNING'}, 'MMD_Camera 下没有唯一的 Camera，相机缺失时请先补全；有多个时请直接选中要导入的 Camera。')
             else:
-                self.report({'WARNING'}, 'VMD 中没有匹配当前所选对象的动画，未更改原有动画或场景帧率。')
+                families={m for _,m in plans if m}
+                why=('文件里有表情，但名称与所选角色的表情不匹配。' if families=={'MORPH'} else
+                     '文件里有模型动作，但没有匹配的骨骼、表情或 IK。' if 'MOTION' in families else
+                     '文件里有镜头或灯光动画，但未找到对应的相机或灯光。')
+                self.report({'WARNING'}, why+'没有更改原动画。')
             return {'CANCELLED'}
         remove_unused_replaced_actions(retired_actions)
-        if self.update_scene_settings:
+        if update_scene:
             auto_scene_setup.set_scene_end(context.scene, max(imported_ends))
-            auto_scene_setup.setupFps(preserve_60=False,
-                                      convert_to_60fps=self.convert_to_60fps)
+            auto_scene_setup.setupFps(preserve_60=False,convert_to_60fps=target_60)
         context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
         audio_path = None
         if self.import_motion_audio and motion_audio_paths:
@@ -931,7 +810,7 @@ class VmdImport:
                 self.report({'WARNING'}, '动作已导入，音频未导入：' + str(exc))
         for root, source_path in motion_sources.items():
             composite = (root not in roots or self.use_NLA or len(assigned_paths.get(root, ())) > 1)
-            pending_sources[root] = (source_path, composite)
+            pending_sources[root] = (source_path, composite, target_60)
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -949,7 +828,7 @@ _common_vmd_settings = {'margin', 'use_mirror', 'use_NLA', 'update_scene_setting
 
 def _vmd_properties(mode):
     settings = (_common_vmd_settings | {'bridge_source_rate', 'repair_morph_cuts'} if mode == 'MORPH'
-                else _common_vmd_settings | {'scale', 'repair_camera_cuts'})
+                else _common_vmd_settings | {'scale', 'bridge_source_rate', 'repair_camera_cuts'})
     props = {}
     for name, prop in VmdImport.__annotations__.items():
         if name in settings or name in {'filepath', 'files', 'directory', 'filter_glob'}:
@@ -959,12 +838,14 @@ def _vmd_properties(mode):
     return props
 
 
+@preset_ui.managed
 class ImportVmd(VmdImport, Operator, ImportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.import_vmd'
     bl_label = '导入 VMD'
     __annotations__ = dict(VmdImport.__annotations__)
 
 
+@preset_ui.managed
 class ImportVmdMorph(VmdImport, Operator, ImportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.import_vmd_morph'
     bl_label = '导入表情 VMD'
@@ -976,6 +857,7 @@ class ImportVmdMorph(VmdImport, Operator, ImportHelper, PreferencesMixin):
         return 'morph' in vmd_profiles.selection_channels(context)
 
 
+@preset_ui.managed
 class ImportVmdCamera(VmdImport, Operator, ImportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.import_vmd_camera'
     bl_label = '导入镜头 VMD'
@@ -987,11 +869,12 @@ class ImportVmdCamera(VmdImport, Operator, ImportHelper, PreferencesMixin):
         return bool(vmd_profiles.selection_channels(context) & {'camera', 'lamp'})
 
 
+@preset_ui.managed
 class ImportVpd(Operator, ImportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.import_vpd'
     bl_label = 'Import VPD File (.vpd)'
     bl_description = "Import VPD file(s) to selected rig's pose library (.vpd)"
-    bl_options = {'REGISTER', 'UNDO', 'PRESET'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     files: bpy.props.CollectionProperty(type=OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
     directory: bpy.props.StringProperty(maxlen=1024, subtype='FILE_PATH', options={'HIDDEN', 'SKIP_SAVE'})
@@ -1089,6 +972,7 @@ class ImportVpd(Operator, ImportHelper, PreferencesMixin):
     def cancel(self, context):
         self.restore_preferences_on_cancel()
 
+@preset_ui.managed
 class ExportPmx(Operator, ExportHelper, PreferencesMixin):
     auto_texture_rel_path_depth: bpy.props.IntProperty(
         name='贴图子目录层数', description='复制贴图且材质未指定路径时：0 只保留文件名，1 保留上一级，-1 保留全部子目录',
@@ -1096,7 +980,7 @@ class ExportPmx(Operator, ExportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.export_pmx'
     bl_label = 'Export PMX File (.pmx)'
     bl_description = 'Export selected MMD model(s) to PMX file(s) (.pmx)'
-    bl_options = {'PRESET'}
+    bl_options = set()
 
     filename_ext = '.pmx'
     filter_glob: bpy.props.StringProperty(default='*.pmx', options={'HIDDEN'})
@@ -1247,11 +1131,12 @@ class ExportPmx(Operator, ExportHelper, PreferencesMixin):
     def cancel(self, context):
         self.restore_preferences_on_cancel()
 
+@preset_ui.managed
 class ExportVmd(Operator, ExportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.export_vmd'
     bl_label = 'Export VMD File (.vmd)'
     bl_description = 'Export motion data of active object to a VMD file (.vmd)'
-    bl_options = {'PRESET'}
+    bl_options = set()
 
     filename_ext = '.vmd'
     filter_glob: bpy.props.StringProperty(default='*.vmd', options={'HIDDEN'})
@@ -1382,12 +1267,13 @@ def _vpd_pose_items(self, context):
     return _vpd_pose_items_cache.setdefault(tuple(items), items)
 
 
+@preset_ui.managed
 class ExportVpd(Operator, ExportHelper, PreferencesMixin):
     bl_idname = 'mmd_tools.export_vpd'
     bl_label = 'Export VPD File (.vpd)'
     bl_description = 'Export to VPD file(s) (.vpd)'
     bl_description = "Export active rig's pose library to VPD file(s) (.vpd)"
-    bl_options = {'PRESET'}
+    bl_options = set()
 
     filename_ext = '.vpd'
     filter_glob: bpy.props.StringProperty(default='*.vpd', options={'HIDDEN'})

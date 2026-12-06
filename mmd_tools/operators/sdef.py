@@ -8,25 +8,31 @@ from bpy.types import Operator
 from mmd_tools.core.model import FnModel
 from mmd_tools.core.sdef import FnSDEF
 
-def _get_target_objects(context):
+def _get_target_objects(context, cleanup=False):
+    def eligible(m):
+        if FnSDEF.has_sdef_data(m):return True
+        keys=m.data.shape_keys
+        return cleanup and ((keys and FnSDEF.SHAPEKEY_NAME in keys.key_blocks) or FnSDEF.MASK_NAME in m.vertex_groups)
+
     root_objects: Set[bpy.types.Object] = set()
     selected_objects: Set[bpy.types.Object] = set()
     for i in context.selected_objects:
         if i.type == 'MESH':
-            selected_objects.add(i)
+            if eligible(i):selected_objects.add(i)
             continue
 
         root = FnModel.find_root(i)
-        if root not in {i, i.parent}:
+        if root is None or root not in {i, i.parent}:
             continue
 
-        root_objects.add(root)
 
         arm = FnModel.find_armature(root)
         if arm is None:
             continue
 
-        selected_objects |= set(FnModel.child_meshes(arm))
+        meshes={m for m in FnModel.child_meshes(arm) if eligible(m)}
+        if meshes:
+            selected_objects.update(meshes);root_objects.add(root)
     return selected_objects, root_objects
 
 class ResetSDEFCache(Operator):
@@ -36,7 +42,10 @@ class ResetSDEFCache(Operator):
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context):
-        target_meshes, _ = _get_target_objects(context)
+        target_meshes, _ = _get_target_objects(context, cleanup=True)
+        if not target_meshes:
+            self.report({'INFO'}, '没有可处理的 SDEF 网格')
+            return {'CANCELLED'}
         for i in target_meshes:
             FnSDEF.clear_cache(i)
         FnSDEF.clear_cache(unused_only=True)
@@ -75,6 +84,9 @@ class BindSDEF(Operator):
 
     def execute(self, context):
         target_meshes, root_objects = _get_target_objects(context)
+        if not target_meshes:
+            self.report({'INFO'}, '没有可处理的 SDEF 网格')
+            return {'CANCELLED'}
 
         for r in root_objects:
             r.mmd_root.use_sdef = True
@@ -91,7 +103,10 @@ class UnbindSDEF(Operator):
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     def execute(self, context):
-        target_meshes, root_objects = _get_target_objects(context)
+        target_meshes, root_objects = _get_target_objects(context, cleanup=True)
+        if not target_meshes:
+            self.report({'INFO'}, '没有可处理的 SDEF 网格')
+            return {'CANCELLED'}
         for i in target_meshes:
             FnSDEF.unbind(i)
 
