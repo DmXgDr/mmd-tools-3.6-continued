@@ -12,23 +12,34 @@ from mmd_tools.properties.morph import (BoneMorph, GroupMorph, MaterialMorph,
 from mmd_tools.properties.translations import MMDTranslation
 
 
-def __driver_variables(id_data, path, index=-1):
-    d = id_data.driver_add(path, index)
-    variables = d.driver.variables
-    for x in variables:
-        variables.remove(x)
-    return d.driver, variables
-
-
-def __add_single_prop(variables, id_obj, data_path, prefix):
-    var = variables.new()
-    var.name = prefix + str(len(variables))
-    var.type = 'SINGLE_PROP'
-    target = var.targets[0]
-    target.id_type = 'OBJECT'
-    target.id = id_obj
-    target.data_path = data_path
-    return var
+def _property_link(owner, path, target, target_path, variable, invert, active):
+    # Automatic imports must not replace or remove someone else's driver.
+    ad = owner.id_data.animation_data
+    full_path = owner.path_from_id(path) if owner != owner.id_data else path
+    fc = ad.drivers.find(full_path) if ad else None
+    expr = 'not ' if invert else ''
+    if fc:
+        d = fc.driver
+        if len(d.variables) != 1 or d.type != 'SCRIPTED':
+            return
+        v = d.variables[0]
+        if not (v.type == 'SINGLE_PROP' and v.name in (variable+'0', variable+'1') and
+                v.targets[0].id == target and v.targets[0].data_path == target_path and d.expression == expr+v.name):
+            return
+        if not active:
+            owner.driver_remove(path)
+            if path == 'influence':
+                owner.influence = float(bool(target.path_resolve(target_path)))
+    elif active:
+        if ad and ad.action and ad.action.fcurves.find(full_path):
+            return
+        d = owner.driver_add(path).driver
+        v = d.variables.new()
+        v.name = variable+'1'
+        v.type = 'SINGLE_PROP'
+        v.targets[0].id = target
+        v.targets[0].data_path = target_path
+        d.expression = expr + v.name
 
 
 def _toggleUsePropertyDriver(self, context):
@@ -36,32 +47,18 @@ def _toggleUsePropertyDriver(self, context):
     rig = mmd_model.Model(root)
     bones = getattr((rig.armature() or root).pose, 'bones', ())
     ik_map = {bones[c.subtarget]: (b, c) for b in bones for c in b.constraints if c.type == 'IK' and c.is_valid and c.subtarget in bones}
-    prop_hide_viewport = 'hide_viewport' if hasattr(root, 'hide_viewport') else 'hide'
-    if self.use_property_driver:
-        for ik, (b, c) in ik_map.items():
-            driver, variables = __driver_variables(c, 'influence')
-            driver.expression = '%s' % __add_single_prop(variables, ik.id_data, ik.path_from_id('mmd_ik_toggle'), 'use_ik').name
-            b = b if c.use_tail else b.parent
-            for b in ([b]+b.parent_recursive)[:c.chain_count]:
-                c = next((c for c in b.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
-                if c:
-                    driver, variables = __driver_variables(c, 'influence')
-                    driver.expression = '%s' % __add_single_prop(variables, ik.id_data, ik.path_from_id('mmd_ik_toggle'), 'use_ik').name
-        for i in rig.meshes():
-            for prop_hide in (prop_hide_viewport, 'hide_render'):
-                driver, variables = __driver_variables(i, prop_hide)
-                driver.expression = 'not %s' % __add_single_prop(variables, root, 'mmd_root.show_meshes', 'show').name
-    else:
-        for ik, (b, c) in ik_map.items():
-            c.driver_remove('influence')
-            b = b if c.use_tail else b.parent
-            for b in ([b]+b.parent_recursive)[:c.chain_count]:
-                c = next((c for c in b.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
-                if c:
-                    c.driver_remove('influence')
-        for i in rig.meshes():
-            for prop_hide in (prop_hide_viewport, 'hide_render'):
-                i.driver_remove(prop_hide)
+    for ik, (b, c) in ik_map.items():
+        target_path = ik.path_from_id('mmd_ik_toggle')
+        _property_link(c, 'influence', ik.id_data, target_path, 'use_ik', False, self.use_property_driver)
+        b = b if c.use_tail else b.parent
+        for b in ([b]+b.parent_recursive)[:c.chain_count]:
+            c = next((c for c in b.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
+            if c:
+                _property_link(c, 'influence', ik.id_data, target_path, 'use_ik', False, self.use_property_driver)
+    for mesh in rig.meshes():
+        for path in ('hide_viewport', 'hide_render'):
+            _property_link(mesh, path, root, 'mmd_root.show_meshes', 'show', True, self.use_property_driver)
+
 
 # ===========================================
 # Callback functions

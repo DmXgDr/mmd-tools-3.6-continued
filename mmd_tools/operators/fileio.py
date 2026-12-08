@@ -577,6 +577,7 @@ class VmdImport:
                 return {'CANCELLED'}
         transaction = None
         pending_sources = {}
+        display_policies = {}
         # Dense bridge captures hold hundreds of thousands of acyclic Python
         # records until the Blender curves are written. Resume cyclic collection
         # after those temporary records leave _execute_motion's scope.
@@ -584,11 +585,13 @@ class VmdImport:
         try:
             modes = {mode for _, mode in plans if mode}
             participants = set().union(*(vmd_profiles.selection_for(context, mode) for mode in modes))
+            participants.update(r for obj in tuple(participants) if obj.type == 'ARMATURE'
+                                for r in (mmd_model.Model.findRoot(obj),) if r)
             transaction = ImportTransaction(context, participants, include_armatures='MOTION' in modes)
             with transaction:
                 if defer_gc:
                     gc.disable()
-                result = self._execute_motion(context, pending_sources, plans)
+                result = self._execute_motion(context, pending_sources, plans, display_policies)
                 if result == {'FINISHED'}:
                     transaction.commit()
         except Exception as error:
@@ -600,6 +603,12 @@ class VmdImport:
             if defer_gc:
                 gc.enable()
         if result == {'FINISHED'}:
+            # A rejected or partly failed import must not change this switch.
+            from ..core.vmd.display_import import apply_policy
+            for root, policy in display_policies.items():
+                apply_policy(root, policy)
+            if display_policies:
+                context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
             # Commit removes retired strips. Compare future edits with the
             # finished animation, including the NLA state Blender actually kept.
             for root, (source_path, composite, target_60) in pending_sources.items():
@@ -607,7 +616,7 @@ class VmdImport:
                 root['_bridge_composite'] = composite
         return result
 
-    def _execute_motion(self, context, pending_sources, plans):
+    def _execute_motion(self, context, pending_sources, plans, display_policies):
         from ..core.vmd.import_options import selected_model_roots, clear_model_motion, clear_armature_motion, remove_unused_replaced_actions
         modes = {mode for _, mode in plans if mode}
         if not self.properties.is_property_set('convert_to_60fps'):
@@ -713,6 +722,16 @@ class VmdImport:
             if importer.property_only:
                 compatible_roots.clear()
                 compatible_armatures.clear()
+            display_targets = set()
+            if mode == 'MOTION':
+                display_targets = {root for arm in compatible_armatures for root in (mmd_model.Model.findRoot(arm),) if root}
+                if importer.property_only and importer.display_policy[2]:
+                    display_targets.update(selected_roots)
+                    display_targets.update(root for arm in bone_cut_targets for root in (mmd_model.Model.findRoot(arm),) if root)
+                # On armature-only import, route the model display track to the
+                # root, not facial tracks or any other unexpected target.
+                if importer.display_policy[2]:
+                    selected_objects.update(display_targets)
             if self.use_pose_mode and mode == 'MOTION':
                 # Keep the explicitly requested pose as the import reference,
                 # even though old channels and the live pose are reset below.
@@ -752,7 +771,15 @@ class VmdImport:
                 if target_key in assigned_targets:
                     continue
                 assigned_targets.add(target_key)
-                if importer.assign(i) and i in compatible_armatures:
+                assigned = importer.assign(i)
+                if assigned and (i in display_targets or i in compatible_armatures):
+                    owner = i if i in display_targets else mmd_model.Model.findRoot(i)
+                    if owner:
+                        display_policies[owner] = importer.display_policy
+                        if not importer.display_policy[2] and not self.use_NLA:
+                            from ..core.vmd.display_import import retire_visibility
+                            retire_visibility(owner, retired_actions)
+                if assigned and i in compatible_armatures:
                     assigned_root = mmd_model.Model.findRoot(i)
                     if assigned_root:
                         motion_sources[assigned_root] = filepath

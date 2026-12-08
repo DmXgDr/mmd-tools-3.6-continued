@@ -21,7 +21,7 @@ class _PackedBoneAnimation(dict):
             stream.write(track)
 
 
-def channels(owner, *, end_only=False):
+def channels(owner, *, end_only=False, only=None):
     """Collect paths and authored times; dense bone samples need only their end."""
     result = defaultdict(set)
     ad = owner.animation_data
@@ -30,6 +30,8 @@ def channels(owner, *, end_only=False):
     def collect(action, timeline, strip_end=None):
         if action:
             for curve in action.fcurves:
+                if only is not None and curve.data_path != only:
+                    continue
                 if not curve.mute and not (curve.group and curve.group.mute):
                     channel = result[curve.data_path]
                     if end_only and strip_end is not None:
@@ -138,6 +140,10 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
     doc.boneAnimation, doc.shapeKeyAnimation, doc.propertyAnimation = bone_tracks, ShapeKeyAnimation(), PropertyAnimation()
     pack_bone = bone_tracks.record.pack
     linear = bone_tracks.linear
+    visibility = 'mmd_root.show_meshes'
+    # Sampling only changes loses authored, same-value display frames on rebake.
+    display_keys = {math.ceil((t-origin)*rate/scene_fps-1e-7)
+                    for t in channels(root, only=visibility).get(visibility, ())}
     previous_state = None
     frame, sub = scene.frame_current, scene.frame_subframe
     try:
@@ -158,7 +164,7 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
             for block, _, weights in shapes:
                 weights.append(block.value)
             state = (root.mmd_root.show_meshes, [(name,bool(b.mmd_ik_toggle)) for b,name in ik])
-            if state != previous_state and (ik or 'mmd_root.show_meshes' in root_paths):
+            if (state != previous_state or sample in display_keys) and (ik or visibility in root_paths):
                 k = PropertyFrameKey()
                 k.frame_number, k.visible, k.ik_states = sample, *state
                 doc.propertyAnimation.append(k)

@@ -506,10 +506,12 @@ def finalize(output, source, model, motion, result, fallback, source_rate=30, ou
     del raw
     count, bone_runs = bounded_bones(blocks[0], last)
     props = bounded_properties(props, last, count > 0)
-    x, y = morph_section(source)
-    morph = source[x:y] if x != y else bytes(4)
+    original, authored = timing.split_character(memoryview(source))
+    props = timing.restore_display(authored, props, source_rate, output_rate)
+    morph_data = original[1]
     if source_rate != output_rate:
-        morph = timing.counted(timing.morph_times(morph[4:],source_rate,output_rate),23)
+        morph_data = timing.morph_times(bytes(morph_data), source_rate, output_rate)
+    morph = timing.counted(morph_data, 23)
     header += struct.pack('<I', count)
 
     parts = [header, *bone_runs, morph]
@@ -759,7 +761,7 @@ def run(job):
         if reusable:
             with staged_model.open('rb') as stream:
                 model_hash = digest_stream(stream)
-            key = [model_hash, header_name.hex(), hashlib.sha256(source).hexdigest(),
+            key = ['display-track-v1', model_hash, header_name.hex(), hashlib.sha256(source).hexdigest(),
                    source_rate, rate, preroll, config['tail']]
             previous = config.get('previous_bake')
             published = reuse_bake(previous, key, model, motion, config['fallback'], job)

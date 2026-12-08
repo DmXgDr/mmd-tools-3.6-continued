@@ -1,10 +1,10 @@
 # MMD Tools 3.6 续更版
 
-**MMD Tools v3.1.2 · 适用于 Blender 3.6 · 基于 MMD Tools 2.10.3**
+**MMD Tools v3.1.3 · 适用于 Blender 3.6 · 基于 MMD Tools 2.10.3**
 
 发布标题：**MMD Tools 3.6 非官方续更版——高版本功能移植与个人定制**
 
-[下载 v3.1.2 插件 ZIP](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/download/v3.1.2/MMD-Tools-3.6-Continued-v3.1.2.zip) · [正式版发布说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/tag/v3.1.2)
+[下载 v3.1.3 插件 ZIP](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/download/v3.1.3/MMD-Tools-3.6-Continued-v3.1.3.zip) · [正式版发布说明](https://github.com/DmXgDr/mmd-tools-3.6-continued/releases/tag/v3.1.3)
 
 <a id="preview-31"></a>
 
@@ -12,9 +12,11 @@
 
 ## 3.1 功能一览
 
+**v3.1.3 更新**：桥烘焙会保留模型显隐。导入动作时，插件会按表示帧数量自动开关「属性」。
+
 **v3.1.2 更新**：老工程烘焙会自动找模型；动作和镜头预设分开管理；角色与镜头混合导入不再因文件顺序改变播放速度。[看完整更新记录](CHANGELOG.md)。
 
-**v3.1.1 安装修复**： 如果覆盖安装旧版后，启用插件时报 `rename_morph` 错误，直接安装上方的 v3.1.2 ZIP，再勾选启用即可。
+**v3.1.1 安装修复**： 如果覆盖安装旧版后，启用插件时报 `rename_morph` 错误，直接安装上方的 v3.1.3 ZIP，再勾选启用即可。
 
 | 功能 | 怎么用 |
 | --- | --- |
@@ -94,7 +96,7 @@ MMD Tools 用于在 Blender 中导入和导出 MMD 模型、动作与姿态，�
 
 ## 安装
 
-1. 下载发布附件中的 `MMD-Tools-3.6-Continued-v3.1.2.zip` **插件安装包**，不要解压。
+1. 下载发布附件中的 `MMD-Tools-3.6-Continued-v3.1.3.zip` **插件安装包**，不要解压。
 2. 在 Blender 的「编辑 → 偏好设置 → 插件 → 安装」中选择该 ZIP，启用 **MMD Tools 3.6 续更版**。
 3. 安装或升级后重启 Blender，再打开工程。
 
@@ -497,9 +499,9 @@ PMX 文件中的字符串长度或记录数量为负数、数据提前结束等�
 
 ## 常见问题
 
-**v3.1.2 与原版 2.10.3 是什么关系？**
+**v3.1.3 与原版 2.10.3 是什么关系？**
 
-**MMD Tools v3.1.2** 是本非官方续更版的发行编号，插件详情、安装包和文档均使用这个版本号。代码基于原版 2.10.3，并移植本文列出的高版本功能；它不代表上游官方发布了一个同名版本。适用的 Blender 版本仍为 3.6。
+**MMD Tools v3.1.3** 是本非官方续更版的发行编号，插件详情、安装包和文档均使用这个版本号。代码基于原版 2.10.3，并移植本文列出的高版本功能；它不代表上游官方发布了一个同名版本。适用的 Blender 版本仍为 3.6。
 
 **拖入文件没有出现窗口？**
 

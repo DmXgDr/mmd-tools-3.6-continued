@@ -431,6 +431,10 @@ class VMDImporter:
             cut_source_path=None, cut_source_rate=30, match_only=False, sections=None):
         self.__vmdFile = vmd.File()
         self.__vmdFile.load(filepath=filepath, first_channel_keys_only=match_only, compact_bone_keys=True, sections=sections)
+        # Count distinct authored VMD times, before frame conversion. Each
+        # display/IK record contains one model-display flag, not one per IK.
+        display = {k.frame_number: bool(k.visible) for k in self.__vmdFile.propertyAnimation}
+        self.display_policy = (len(display) >= 2, next(iter(display.values()), True), bool(display))
         self.__half_frames = source_rate == 60
         if source_rate == 60:
             # Work in native MMD time before applying margin and scene retiming.
@@ -1049,6 +1053,10 @@ class VMDImporter:
         for keyFrame in propertyAnim:
             self.__keyframe_insert(action.fcurves, 'mmd_root.show_meshes', keyFrame.frame_number+self.__frame_margin, float(keyFrame.visible))
 
+        curve = action.fcurves.find('mmd_root.show_meshes')
+        for point in curve.keyframe_points:
+            point.interpolation = 'CONSTANT'
+        curve.update()
         self.__assign_action(rootObj, action)
 
 

@@ -326,6 +326,38 @@ def _merged_property(tick, events):
     return struct.pack('<IBI', tick, visibility, len(switches)) + b''.join(switches.values())
 
 
+def restore_display(authored, captured, source_rate, output_rate):
+    """The user's display keys and the bridge's baked IK share *one* VMD track."""
+    if not authored:
+        return captured
+    if source_rate not in (30, 60) or output_rate not in (30, 60):
+        raise ValueError('不支持的模型表示帧率')
+    # Same-rate keys, including deliberately repeated values, keep their ticks.
+    # Downsampling a step takes effect at the first representable output time.
+    display = {}
+    for rec in sorted(authored, key=_property_frame):
+        frame = _property_frame(rec)
+        display[(frame * output_rate + source_rate - 1) // source_rate] = rec[4]
+    baked = {}
+    for rec in captured:  # IK updates at the same tick may mention different names.
+        baked.setdefault(_property_frame(rec), []).append(rec)
+    ticks = display.keys() | baked.keys()
+    if min(ticks) > 0 and display[min(display)] == 0:
+        ticks.add(0)  # Do not extrapolate the first OFF key backwards.
+    visible, switches = 1, {}
+    result = []
+    for tick in sorted(ticks):
+        visible = display.get(tick, visible)
+        for rec in baked.get(tick, ()):
+            for raw in records(rec[9:], 21):
+                switch = bytes(raw)
+                switches[switch[:20].partition(b'\0')[0]] = switch
+        # MMD readers expect a consistent IK table. Never re-enable a solver
+        # from the source VMD on already baked bones.
+        result.append(struct.pack('<IBI', tick, visible, len(switches)) + b''.join(switches.values()))
+    return result
+
+
 def native_input(data, source_rate):
     blocks, props = split_character(memoryview(data) if source_rate == 30 else data)
     bone, morph = blocks[:2]
@@ -335,13 +367,22 @@ def native_input(data, source_rate):
         # MMD must receive only the character tracks of a mixed file.
         data = b''.join((data[:50], counted(bone, 111), counted(morph, 23), bytes(12),
                          struct.pack('<I', len(props)), *props))
-    # QuickVMD can write a default display key even for a model with no IK.
-    # Feeding that otherwise empty track back to MMD 9.32 can break motion loading.
-    if (bone or morph) and props == [struct.pack('<IBI', 0, 1, 0)]:
-        if source_rate == 30:
-            offset = 50 + 5 * 4 + len(bone) + len(morph)
-            return data[:offset] + bytes(4) + data[offset + 4 + len(props[0]):]
-        props = []
+    # MMD 9.32 can crash loading display-only records with zero IK entries,
+    # not just a neutral frame zero. Display is restored from the untouched
+    # source on publication; the simulator only needs the real IK switches.
+    if any(len(rec) == 9 for rec in props):
+        last_show = max(_property_frame(rec) for rec in props)
+        props = [bytes(rec[:4]) + bytes((1,)) + bytes(rec[5:]) for rec in props if len(rec) > 9]
+        if last_show > max((_property_frame(rec) for rec in props), default=0):
+            # Deleting the display track must not shorten physics or its tail.
+            last_morph = max((t for t, in struct.iter_unpack('<15xI4x', morph)), default=0)
+            if last_show > last_morph:
+                idx, (last_bone,) = max(enumerate(struct.iter_unpack('<15xI92x', bone)), key=lambda pair: pair[1])
+                if last_show > last_bone:
+                    held = bytes(bone[idx*111:(idx+1)*111])
+                    bone = b''.join((bone, _key_at(held, 15, last_show)))
+        data = b''.join((data[:50], counted(bone, 111), counted(morph, 23), bytes(12),
+                         struct.pack('<I', len(props)), *props))
     if source_rate == 30:
         return data if len(data) > 54+len(bone) else data + bytes(20)
     bone = half_rate_bones(bone)
