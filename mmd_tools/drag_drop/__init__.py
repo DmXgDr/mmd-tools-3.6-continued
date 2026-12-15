@@ -190,6 +190,10 @@ def property_arguments(instance, operator):
         # invocation accepts their contents (notably files) as dictionaries.
         if key in {'rna_type','mmd_preset','cam_preset','mmd_preset_token'} or (prop.is_readonly and key != 'files'):
             continue
+        # These computed UI enums report as set even when untouched. Their
+        # setters already wrote convert_to_60fps and timeline_rate_explicit.
+        if key in {'motion_timeline_fps', 'cam_motion_timeline_fps'}:
+            continue
         if key.startswith('cam_') and not getattr(instance,'cam_bank_ready',False) and not instance.properties.is_property_set(key,ghost=False):
             continue
         value = getattr(instance, key)

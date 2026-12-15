@@ -177,7 +177,8 @@ class ImportTransaction:
                 _restore(obj, values)
                 obj.hide_set(hidden)
                 if show_meshes is not None:
-                    obj.mmd_root.show_meshes = show_meshes
+                    # Do not run the manual show-all callback over restored meshes.
+                    obj.mmd_root['show_meshes'] = show_meshes
             for obj, values in self.camera_properties.items():
                 _restore(obj.mmd_camera, values)
             for data, (values, dof) in self.camera_data.items():

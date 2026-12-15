@@ -111,7 +111,7 @@ def _restore_cut_samples(curve, holds):
     curve.update()
 
 
-def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None, curve_sample_holds=None, scaled_curves=()):
+def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None, curve_sample_holds=None, scaled_curves=(), preserved=()):
     """Scale a newly imported action about frame zero, then close cut gaps.
 
     Handle coordinates follow exactly the same affine transform as each key.
@@ -120,6 +120,8 @@ def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None, curve_samp
     """
     cuts = set(cut_frames)
     for curve in action.fcurves:
+        if curve in preserved:
+            continue
         if curve in scaled_curves:
             curve.update()
             continue

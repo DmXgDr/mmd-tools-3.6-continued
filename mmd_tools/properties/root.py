@@ -55,8 +55,13 @@ def _toggleUsePropertyDriver(self, context):
             c = next((c for c in b.constraints if c.type == 'LIMIT_ROTATION' and not c.mute), None)
             if c:
                 _property_link(c, 'influence', ik.id_data, target_path, 'use_ik', False, self.use_property_driver)
+    from ..core.vmd.display_import import keyed_visibility
     for mesh in rig.meshes():
         for path in ('hide_viewport', 'hide_render'):
+            # A disabled part stays disabled. Only channels originally on
+            # receive our driver, so disabling it can safely restore them.
+            if self.use_property_driver and (getattr(mesh, path) or keyed_visibility(mesh.animation_data, path)):
+                continue
             _property_link(mesh, path, root, 'mmd_root.show_meshes', 'show', True, self.use_property_driver)
 
 
@@ -91,6 +96,10 @@ def _toggleUseSDEF(self, context):
 
 
 def _toggleVisibilityOfMeshes(self, context):
+    if self.use_property_driver:
+        # The drivers already gate both render and viewport. Never flatten
+        # the per-part switches or per-view-layer eye states as well.
+        return
     root = self.id_data
     hide = not self.show_meshes
     meshes = list(mmd_model.Model(root).meshes())
@@ -309,6 +318,9 @@ class MMDRoot(bpy.types.PropertyGroup):
                ('60', '固定 60 fps', '每秒烘焙 60 次，保留半个 MMD 帧之间的物理运动', 1)],
         default='AUTO')
     bridge_input_rate: bpy.props.EnumProperty(name='原 VMD 帧率', items=[('30','30 fps','标准 MMD 动作'),('60','60 fps','按 60 fps 采样的 VMD')], default='30')
+    bridge_cut_buffer: bpy.props.BoolProperty(
+        name='瞬切缓冲', default=False,
+        description='骨骼瞬切时，临时加 30～50 帧让角色慢慢切换姿势，减少头发和衣摆突然甩飞。烘完自动删掉缓冲帧，动作时长不变')
     bridge_tail: bpy.props.IntProperty(name='尾部补帧', default=30, min=0, max=10000,
         description='在 MMD 动作末帧后继续模拟的帧数（30 fps）')
     """ MMDモデルデータ

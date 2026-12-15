@@ -398,6 +398,36 @@ class PropertyAnimation(_AnimationListBase):
         return PropertyFrameKey
 
 
+class _FingerprintReader:
+    """Hash the exact bytes imported, including skipped sections, in one pass."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.tell = stream.tell
+        from .bridge_timing import motion_hash
+        self.digest = motion_hash()
+
+    def read(self, size):
+        data = self._stream.read(size)
+        self.digest.update(data)
+        return data
+
+    def seek(self, size, whence):
+        # The VMD reader only skips forward. Bound memory even for bad counts.
+        if whence != 1 or size < 0:
+            raise ValueError('expected a forward VMD skip')
+        while size:
+            chunk = self.read(min(size, 1 << 20))
+            if not chunk:
+                raise struct.error('incomplete skipped section')
+            size -= len(chunk)
+
+    def finish(self):
+        while self.read(1 << 20):
+            pass
+        return self.digest.hexdigest()
+
+
 class File:
     def __init__(self):
         self.filepath = None
@@ -412,7 +442,11 @@ class File:
     def load(self, **args):
         path = args['filepath']
 
+        self.source_digest = ''
         with open(path, 'rb') as fin:
+            end = os.fstat(fin.fileno()).st_size
+            if args.get('fingerprint'):
+                fin = _FingerprintReader(fin)
             self.filepath = path
             self.header = Header()
             self.boneAnimation = BoneAnimation()
@@ -426,7 +460,6 @@ class File:
                 self.header.load(fin)
             except struct.error as exc:
                 raise InvalidFileError('VMD 文件头不完整：%s' % path) from exc
-            end = os.fstat(fin.fileno()).st_size
             sections = (('骨骼', self.boneAnimation), ('表情', self.shapeKeyAnimation),
                         ('相机', self.cameraAnimation), ('灯光', self.lampAnimation),
                         ('阴影', self.selfShadowAnimation), ('显示与 IK', self.propertyAnimation))
@@ -457,6 +490,8 @@ class File:
                 except struct.error as exc:
                     raise InvalidFileError('VMD %s段不完整或无效：%s（字节 %d）' %
                                            (label, path, fin.tell())) from exc
+            if isinstance(fin, _FingerprintReader):
+                self.source_digest = fin.finish()
 
     def save(self, **args):
         path = args.get('filepath', self.filepath)

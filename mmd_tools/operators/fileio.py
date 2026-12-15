@@ -401,7 +401,7 @@ class VmdImport:
         description='只在时间翻倍时生效；独立相邻帧对按间隔处理，连续关键帧簇及烘焙段识别明显跳变，将切镜后一关键帧前移 1 帧；可能误判，请检查结果')
     repair_bone_cuts: bpy.props.BoolProperty(
         name='保留骨骼瞬切', default=False,
-        description='30 fps 原动作在相邻帧突然换姿势时，让新增的中间帧直接进入新姿势。60 fps 原动作经过桥烘焙后，按原切换帧恢复姿势')
+        description='30 帧转 60 帧时，骨骼瞬切和模型显隐都在新增的中间帧切换。原生 60 帧动作不提前')
     repair_morph_cuts: bpy.props.BoolProperty(
         name='保留表情瞬切', default=False,
         description='30 fps 原表情在相邻帧突然切换时，让新增的中间帧直接进入新表情。60 fps 原动作经过桥烘焙后，按原切换帧恢复表情')
@@ -494,6 +494,7 @@ class VmdImport:
                 layout.prop(model, 'bridge_rate')
                 layout.prop(model, 'bridge_preroll')
                 layout.prop(model, 'bridge_tail')
+                layout.prop(model, 'bridge_cut_buffer')
         else:
             source_rate = self.bridge_source_rate
             layout.label(text=bridge_bake.import_rate_summary(target_60, source_rate=source_rate))
@@ -503,7 +504,7 @@ class VmdImport:
             native_60_direct = (self.bridge_source_rate == '60'
                                 and not (target and self.bridge_bake))
             if not native_60_direct:
-                if allow_bone:
+                if allow_bone or 'property' in channels:
                     prop(layout, 'repair_bone_cuts')
                 if allow_morph:
                     prop(layout, 'repair_morph_cuts')
@@ -611,8 +612,8 @@ class VmdImport:
                 context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
             # Commit removes retired strips. Compare future edits with the
             # finished animation, including the NLA state Blender actually kept.
-            for root, (source_path, composite, target_60) in pending_sources.items():
-                bridge_bake.remember_source(root, source_path, self, target_60)
+            for root, (source_path, composite, target_60, digest) in pending_sources.items():
+                bridge_bake.remember_source(root, source_path, self, target_60, digest)
                 root['_bridge_composite'] = composite
         return result
 
@@ -632,19 +633,24 @@ class VmdImport:
         if self.bridge_result_file and self.bridge_name_map and 'MOTION' in modes:
             import json
             bone_mapper=bridge_wire_mapper(json.loads(self.bridge_name_map))
-        imported_ends = []
+        imported_any = False
         # EXEC_DEFAULT callers can provide a single generic settings bank. Do
         # not replace it with uninitialized cam_* defaults in that case.
-        separate_camera = getattr(self,'cam_bank_ready',False) or (
-            hasattr(self,'cam_bank_ready') and any(self.properties.is_property_set('cam_'+k,ghost=False)
-                                                  for k in preset_ui.CAM_FIELDS))
+        # In 3.6 the virtual cam_motion_timeline_fps enum always reports
+        # is_property_set=True. Its setter writes the two real flags below.
+        separate_camera = getattr(self, 'cam_bank_ready', False) or (
+            hasattr(self, 'cam_bank_ready') and any(
+                self.properties.is_property_set('cam_' + k, ghost=False)
+                for k in preset_ui.CAM_FIELDS if k != 'motion_timeline_fps'))
         camera_settings = preset_ui.CameraBank(self) if separate_camera else self
         target_60 = vmd_profiles.batch_timeline_60(context,modes,self,camera_settings)
         update_scene = False
+        imported_targets = set()
         retired_actions = set()
         motion_audio_paths = []
         motion_audio_start = None
         motion_sources = {}
+        source_digests = {}
         assigned_paths = {}
         for filepath, mode in plans:
             if mode is None:
@@ -691,6 +697,7 @@ class VmdImport:
             importer = vmd_importer.VMDImporter(
                 filepath=self.bridge_result_file or filepath,
                 sections=sections,
+                fingerprint=mode == 'MOTION' and not self.bridge_result_file,
                 nla_at=self.bridge_nla_at if self.bridge_result_file and self.bridge_nla_at!=-1048574 else None,
                 frame_origin=(self.bridge_frame_origin/(2 if target_60 else 1)
                               if self.bridge_result_file and self.bridge_frame_origin>=0 else None),
@@ -713,6 +720,9 @@ class VmdImport:
                 morph_blocked=morph_blocked,
                 )
 
+            if importer.source_digest:
+                source_digests[filepath] = importer.source_digest
+
             # Parse and match actual bone/morph names before destructive cleanup.
             # A camera-only/unmatched file must not clear a selected character.
             # Reset each root once, at its first compatible file in this batch.
@@ -724,8 +734,13 @@ class VmdImport:
                 compatible_armatures.clear()
             display_targets = set()
             if mode == 'MOTION':
+                # A selected root describes the intended receivers, not blanket
+                # permission to write display flags from a different skeleton.
+                selected_objects.difference_update(selected_roots)
+                if 'bone' in tracks:
+                    selected_objects.difference_update(bone_cut_targets - compatible_armatures)
                 display_targets = {root for arm in compatible_armatures for root in (mmd_model.Model.findRoot(arm),) if root}
-                if importer.property_only and importer.display_policy[2]:
+                if importer.property_only and 'bone' not in tracks and importer.display_policy[2]:
                     display_targets.update(selected_roots)
                     display_targets.update(root for arm in bone_cut_targets for root in (mmd_model.Model.findRoot(arm),) if root)
                 # On armature-only import, route the model display track to the
@@ -772,6 +787,8 @@ class VmdImport:
                     continue
                 assigned_targets.add(target_key)
                 assigned = importer.assign(i)
+                if assigned:
+                    imported_targets.add(i)
                 if assigned and (i in display_targets or i in compatible_armatures):
                     owner = i if i in display_targets else mmd_model.Model.findRoot(i)
                     if owner:
@@ -779,13 +796,17 @@ class VmdImport:
                         if not importer.display_policy[2] and not self.use_NLA:
                             from ..core.vmd.display_import import retire_visibility
                             retire_visibility(owner, retired_actions)
-                if assigned and i in compatible_armatures:
-                    assigned_root = mmd_model.Model.findRoot(i)
+                if assigned and (i in compatible_armatures or i in display_targets or i in morph_cut_targets):
+                    # Remember every file that actually contributed to this
+                    # character. A face-only clip must not become the body
+                    # source or disappear when the sidebar bakes the result.
+                    assigned_root = i if i in display_targets else mmd_model.Model.findRoot(i)
                     if assigned_root:
-                        motion_sources[assigned_root] = filepath
-                        assigned_paths.setdefault(assigned_root,set()).add(filepath)
+                        if i in compatible_armatures:
+                            motion_sources[assigned_root] = filepath
+                        assigned_paths.setdefault(assigned_root, set()).add(filepath)
             if importer.assigned_action_count:
-                imported_ends.append(importer.motion_end_frame)
+                imported_any = True
                 update_scene |= settings.update_scene_settings
             retired_actions.update(importer.replaced_actions)
             if compatible_roots & audio_roots and importer.assigned_action_count:
@@ -802,7 +823,7 @@ class VmdImport:
                 logging.info(' Motion cut repair: %s', importer.cut_repair_summary())
             logging.info(' Finished importing motion in %f seconds.', time.time() - start_time)
 
-        if not imported_ends:
+        if not imported_any:
             if any(obj.type == 'EMPTY' and obj.mmd_type == 'CAMERA' for obj in selected_objects):
                 self.report({'WARNING'}, 'MMD_Camera 下没有唯一的 Camera，相机缺失时请先补全；有多个时请直接选中要导入的 Camera。')
             else:
@@ -814,7 +835,7 @@ class VmdImport:
             return {'CANCELLED'}
         remove_unused_replaced_actions(retired_actions)
         if update_scene:
-            auto_scene_setup.set_scene_end(context.scene, max(imported_ends))
+            auto_scene_setup.setupFrameRanges(imported=imported_targets)
             auto_scene_setup.setupFps(preserve_60=False,convert_to_60fps=target_60)
         context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
         audio_path = None
@@ -837,7 +858,7 @@ class VmdImport:
                 self.report({'WARNING'}, '动作已导入，音频未导入：' + str(exc))
         for root, source_path in motion_sources.items():
             composite = (root not in roots or self.use_NLA or len(assigned_paths.get(root, ())) > 1)
-            pending_sources[root] = (source_path, composite, target_60)
+            pending_sources[root] = (source_path, composite, target_60, source_digests.get(source_path, ''))
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -1078,25 +1099,45 @@ class ExportPmx(Operator, ExportHelper, PreferencesMixin):
         return obj in context.selected_objects and mmd_model.Model.findRoot(obj)
 
     def execute(self, context):
+        requested = self.filepath
+        folder = os.path.dirname(requested)
+        models = {mmd_model.Model.findRoot(i) for i in context.selected_objects}
+        models.discard(None)
+        if not models:
+            return {'CANCELLED'}
         try:
-            folder = os.path.dirname(self.filepath)
-            models = {mmd_model.Model.findRoot(i) for i in context.selected_objects}
-            for root in models:
-                if root is None:
-                    continue
-                # use original self.filepath when export only one model
-                # otherwise, use root object's name as file name
+            plan = []
+            reserved = set()
+            for root in sorted(models, key=lambda obj: (obj.name.casefold(), obj.name)):
+                target = requested
                 if len(models) > 1:
-                    model_name = bpy.path.clean_name(root.name)
-                    model_folder = os.path.join(folder, model_name)
-                    os.makedirs(model_folder, exist_ok=True)
-                    self.filepath = os.path.join(model_folder, model_name + '.pmx')
+                    base = bpy.path.clean_name(root.name).rstrip(' .') or 'model'
+                    if re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', base, re.I):
+                        base = '_' + base
+                    name = base
+                    index = 1
+                    while True:
+                        directory = os.path.join(folder, name)
+                        target = os.path.join(directory, name + '.pmx')
+                        key = os.path.normcase(os.path.realpath(directory)).casefold()
+                        # The file picker never confirmed replacement of derived files.
+                        if key not in reserved and not os.path.lexists(directory):
+                            reserved.add(key)
+                            break
+                        index += 1
+                        name = '%s_%d' % (base, index)
+                plan.append((root, target))
+            for root, target in plan:
+                if len(plan) > 1:
+                    os.makedirs(os.path.dirname(target), exist_ok=False)
+                self.filepath = target
                 if self._do_execute(context, root) == {'CANCELLED'}:
                     return {'CANCELLED'}
-        except Exception as e:
-            err_msg = traceback.format_exc()
-            self.report({'ERROR'}, err_msg)
+        except Exception:
+            self.report({'ERROR'}, traceback.format_exc())
             return {'CANCELLED'}
+        finally:
+            self.filepath = requested
         return {'FINISHED'}
 
     def _do_execute(self, context, root):
@@ -1258,7 +1299,7 @@ class ExportVmd(Operator, ExportHelper, PreferencesMixin):
             start_time = time.time()
             vmd_exporter.VMDExporter().export(**params)
             logging.info(' Finished exporting motion in %f seconds.', time.time() - start_time)
-        except vmd_exporter.MorphConflict as exc:
+        except ValueError as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         except Exception as e:

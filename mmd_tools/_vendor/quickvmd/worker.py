@@ -499,11 +499,14 @@ def bounded_properties(props, last, has_bones):
 
 
 def finalize(output, source, model, motion, result, fallback, source_rate=30, output_rate=30, last=None,
-             preroll=0, header_name=None, checksum=None):
+             preroll=0, header_name=None, checksum=None, cut_buffers=(), half_steps=None):
     raw = output.read_bytes()
     header = raw[:30] + (model_header(model) if header_name is None else header_name)
     blocks, props = timing.trimmed_tracks(raw, preroll * output_rate // 30)
     del raw
+    if cut_buffers:
+        from core.vmd import bridge_buffer
+        blocks, props = bridge_buffer.remove(blocks, props, cut_buffers, output_rate, half_steps)
     count, bone_runs = bounded_bones(blocks[0], last)
     props = bounded_properties(props, last, count > 0)
     original, authored = timing.split_character(memoryview(source))
@@ -559,27 +562,29 @@ def run_helper(job, host, command):
                 process.wait()
 
 
-def prepare_model(model, runtime, job, config, host):
+def prepare_model(model, runtime, job, config, host, inspect=None):
     target = runtime / 'UserFile/Model/model.pmx'
     if model.suffix.lower() == '.pmx':
-        return capture_model(model, target)
+        return capture_model(model, target, inspect)
     host.status('后台转换 PMD 模型')
     helper = Path(__file__).with_name('prepare_pmd.py')
     run_helper(job, host, [sys.executable, '-I', '-B', '-X', 'utf8', str(helper), str(model), str(target)])
-    staged = capture_model(target, target)
+    staged = capture_model(target, target, inspect)
     if staged != target:
         target.unlink()
     return staged
 
 
-def capture_model(source, full):
+def capture_model(source, full, inspect=None):
     from core.pmx import InvalidFileError
     from core.pmx.bake_mesh import IncompatiblePhysics, name_private_copy, physics_only
     try:
-        data = physics_only(source)
+        data = physics_only(source, inspect=inspect)
     except (InvalidFileError, ValueError, struct.error):
         data = None
     if data is None:
+        if inspect is not None:
+            inspect.clear()
         with source.open('rb') as stream:
             if stream.read(8) == b'PMX ' + struct.pack('<f', 2.1):
                 raise IncompatiblePhysics('无法安全读取这个 PMX 2.1 的物理数据，请使用该角色的 MMD 版 PMX')
@@ -617,10 +622,15 @@ def record_model(host, runtime, model, motion, tail, rate):
     return result, last
 
 
-def cache_motion(source, directory):
+def cache_motion(source, directory, digest=None):
     directory = Path(directory)
-    path = directory / (hashlib.sha256(source).hexdigest() + '.vmd')
-    if not path.is_file():
+    path = directory / ((digest or timing.motion_hash(source).hexdigest()) + '.vmd')
+    try:
+        with path.open('rb') as stream:
+            valid = digest_stream(stream, timing.motion_hash(expected=path.stem)) == path.stem
+    except OSError:
+        valid = False
+    if not valid:
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
             staged = Path(temp.name)
         try:
@@ -629,8 +639,9 @@ def cache_motion(source, directory):
                 os.replace(staged, path)
             except PermissionError:
                 # Another Blender can publish and open the identical file first.
-                if not path.is_file():
-                    raise
+                with path.open('rb') as stream:
+                    if digest_stream(stream, timing.motion_hash(expected=path.stem)) != path.stem:
+                        raise
         finally:
             staged.unlink(missing_ok=True)
     return str(path)
@@ -657,8 +668,9 @@ def stage_runtime(archive, runtime):
             settings.write_bytes(b''.join(lines))
 
 
-def digest_stream(stream):
-    digest = hashlib.sha256()
+def digest_stream(stream, digest=None):
+    if digest is None:
+        digest = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
         digest.update(chunk)
     return digest.hexdigest()
@@ -721,6 +733,9 @@ def run(job):
             host.status('正在将 Blender 中的角色动作导出为 VMD')
             blender_helper(job,config,host,'prepare_motion.py',job)
         source = Path(config.get('input',motion)).read_bytes()
+        digest = config.get('input_digest')
+        if digest and timing.motion_hash(source, digest).hexdigest() != digest:
+            raise ValueError('动作文件已变更，请重新烘焙')
         if config.get('edit'):
             settings = config['edit']
             end = json.loads((job/'snapshot-end.json').read_text('utf-8'))/2
@@ -733,6 +748,7 @@ def run(job):
             start_morph, end_morph = morph_section(source)
             if end_morph > start_morph + 4:
                 source = source[:start_morph] + bytes(4) + source[end_morph:]
+                digest = None
         source_rate, rate = config.get('source_rate',30), config.get('rate',30)
         preroll = int(config.get('preroll', timing.DEFAULT_PREROLL))
         model = Path(config['model'])
@@ -745,7 +761,18 @@ def run(job):
         addon_path = str(Path(__file__).resolve().parents[2])
         if addon_path not in sys.path:
             sys.path.insert(0, addon_path)
-        staged_model = prepare_model(model, runtime, job, config, host)
+        buffered = bool(config.get('cut_buffer'))
+        inspected = {} if buffered else None
+        staged_model = prepare_model(model, runtime, job, config, host, inspected)
+        cut_buffers = []
+        half_steps = {} if buffered and rate == 60 else None
+        if buffered:
+            from core.vmd import bridge_buffer
+            host.status('正在检测骨骼瞬切')
+            cut_buffers = bridge_buffer.plan(source, source_rate, inspected, half_steps)
+            print('Temporary cut buffers:', cut_buffers, flush=True)
+        del inspected
+        extra = sum(c.frames for c in cut_buffers)
         print('Capture PMX:', staged_model.name, flush=True)
         header_name = (config['model_title'].encode('shift_jis','replace')[:20].ljust(20,b'\0')
                        if 'model_title' in config else model_header(model))
@@ -755,14 +782,16 @@ def run(job):
         if config.get('cut_from_edit_cache'):
             cut_source = cache or config['input']
         elif config.get('cut_cache'):
-            cut_source = cache_motion(source, config['cut_cache'])
+            cut_source = cache_motion(source, config['cut_cache'], digest)
         reusable = config.get('file_import', False) and config.get('fallback') and not config.get('edit')
         published, last_bake = None, None
         if reusable:
             with staged_model.open('rb') as stream:
                 model_hash = digest_stream(stream)
-            key = ['display-track-v1', model_hash, header_name.hex(), hashlib.sha256(source).hexdigest(),
+            key = ['display-track-v1', model_hash, header_name.hex(), digest or timing.motion_hash(source).hexdigest(),
                    source_rate, rate, preroll, config['tail']]
+            if buffered:
+                key.extend(['cut-buffer-v1', [list(c) for c in cut_buffers]])
             previous = config.get('previous_bake')
             published = reuse_bake(previous, key, model, motion, config['fallback'], job)
             if published:
@@ -778,7 +807,10 @@ def run(job):
             ini = runtime / 'mmdbridge_settings' / 'MikuMikuDance_CHS.exe.ini'
             with ini.open('ab') as f:
                 f.write(('\r\n[QuickVMD]\r\nUseMotionFolder=0\r\nTailFrames=%d\r\n' % config['tail']).encode('ascii'))
-            native = timing.native_input(source,source_rate)
+            native = timing.native_input(source, source_rate)
+            if cut_buffers:
+                host.status('正在为 %d 处瞬切添加缓冲' % len(cut_buffers))
+                native = bridge_buffer.insert(native, cut_buffers)
             if preroll:
                 native = timing.with_preroll(native, preroll)
             snapshot = job / 'input.vmd'
@@ -790,16 +822,21 @@ def run(job):
             if last_native - config['tail'] < preroll:
                 raise ValueError('MMD 未读到完整的预热动作')
             last_native -= preroll
+            if cut_buffers:
+                if last_native - config['tail'] < cut_buffers[-1].tick + extra:
+                    raise ValueError('MMD 没有完整读入瞬切缓冲，已停止本次烘焙')
+                last_native -= extra
+                host.status('正在移除瞬切缓冲帧')
             if (job / 'cancel').exists():
                 raise InterruptedError('已取消烘焙')
             checksum = hashlib.sha256() if reusable else None
             published = finalize(output, source, model, motion, job / 'result.vmd', config.get('fallback'),
-                                 source_rate, rate, last_native*rate//30, preroll, header_name, checksum)
+                                 source_rate, rate, last_native*rate//30, preroll, header_name, checksum, cut_buffers, half_steps)
             if reusable:
                 last_bake = dict(key=key, digest=checksum.hexdigest(), path=str(published), end=last_native)
         write_state(job, message='已复用上次的物理烘焙' if reused else '烘焙完成', done=True,
                     output=str(published), end=last_native, cache=cache, credit=credit,
-                    cut_source=cut_source, file_bake=last_bake, reused=reused)
+                    cut_source=cut_source, file_bake=last_bake, reused=reused, cut_buffers=cut_buffers)
         delivered = True
     finally:
         try:

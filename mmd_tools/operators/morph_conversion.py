@@ -33,7 +33,7 @@ class _ConvertMorph:
             return {'CANCELLED'}
         active, selected = context.active_object, set(context.selected_objects)
         try:
-            convert(context, Model(root), self.kind, names)
+            skipped = convert(context, Model(root), self.kind, names)
         except (ValueError, RuntimeError, KeyError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -41,7 +41,11 @@ class _ConvertMorph:
             for obj in set(context.selected_objects) ^ selected:
                 obj.select_set(obj in selected)
             context.view_layer.objects.active = active
-        self.report({'INFO'}, '已转换为顶点表情：%d' % len(names))
+        if skipped:
+            self.report({'WARNING'}, '已跳过重名或无法确认来源的表情：' + '、'.join(skipped[:4]))
+            if len(skipped) == len(names):
+                return {'CANCELLED'}
+        self.report({'INFO'}, '已转换为顶点表情：%d' % (len(names) - len(skipped)))
         return {'FINISHED'}
 
 

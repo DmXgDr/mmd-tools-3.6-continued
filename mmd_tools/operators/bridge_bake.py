@@ -1,5 +1,6 @@
 """Background QuickVMD jobs. All Blender data access stays on the main thread."""
 from array import array
+from functools import lru_cache
 from hashlib import blake2b
 import json
 import os
@@ -15,8 +16,7 @@ import bpy
 from bpy.app.handlers import persistent
 from .. import auto_scene_setup
 from ..core.model import Model
-from ..core.vmd.importer import VMDImporter
-from ..core.vmd.bridge_timing import bake_motion_file, output_sample_rate
+from ..core.vmd.bridge_timing import bake_motion_file, motion_hash, output_sample_rate
 from . import vmd_profiles
 from . import timeline_physics, bridge_model
 
@@ -88,7 +88,7 @@ def settings(operator):
     return {name: getattr(operator, name) for name in _options if getattr(operator, name) not in ('', None)}
 
 
-def remember_source(root, path, operator, target_60):
+def remember_source(root, path, operator, target_60, digest=''):
     root.mmd_root.bridge_motion = os.path.abspath(path)
     options = settings(operator)
     # Store the actual key spacing, not the role preset's requested spacing.
@@ -101,6 +101,7 @@ def remember_source(root, path, operator, target_60):
     root['_bridge_import_options'] = json.dumps(options)
     root['_bridge_baseline'] = signature(root)
     root['_bridge_source_path'] = root.mmd_root.bridge_motion
+    root['_bridge_source_digest'] = digest
     if not operator.bridge_result_file:
         root.mmd_root.bridge_input_rate = operator.bridge_source_rate
         for key in ('_bridge_cached_input', '_bridge_cached_tail_credit', '_bridge_baked_end', '_bridge_until',
@@ -270,7 +271,40 @@ def _file_input(motion, replacement=False):
     return _BakeInput('file', title, motion.name, motion)
 
 
-def _sidebar_input(root, motion, before=None, watched=None):
+def _file_digest(path, expected=''):
+    digest = motion_hash(expected=expected)
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@lru_cache(maxsize=16)
+def _preview_digest(path, stamp, expected):
+    # Do not read a large VMD on every UI redraw or F-curve edit.
+    return _file_digest(path, expected)
+
+
+def _verified(path, expected, payload, preview):
+    if not expected or not path or not path.is_file():
+        return False
+    try:
+        if preview:
+            return _preview_digest(path, _file_stamp(str(path)), expected) == expected
+        if payload is None:
+            return _file_digest(path, expected) == expected
+        # Never trust timestamps when actually baking. Reuse this same read
+        # for name normalization and preflight, even on large motions.
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if motion_hash(raw, expected).hexdigest() != expected:
+        return False
+    payload.update(raw=raw, digest=expected)
+    return True
+
+
+def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, preview=False):
     stored = root.get('_bridge_source_path', '')
     same = _same_source(str(motion), stored) if motion else bool(root.get('_bridge_generated_source'))
     # An explicitly chosen replacement takes precedence over the current action and its cache.
@@ -281,19 +315,29 @@ def _sidebar_input(root, motion, before=None, watched=None):
     cache = root.get('_bridge_cached_input', '') if same else ''
     baseline = root.get('_bridge_baseline')
     unchanged = _baseline_matches(baseline, before)
-    if unchanged and cache and bake_motion_file(cache):
+    if (unchanged and cache and bake_motion_file(cache)
+            and _verified(Path(cache), Path(cache).stem, payload, preview)):
         return _BakeInput('cache', '使用上次导出的角色动作', '角色动画与上次烘焙时一致', Path(cache))
     has_keys = _has_animation(Model(root))
     if same and baseline and not unchanged and not has_keys:
         raise ValueError('角色动作已清空，请先导入动作')
-    if has_keys and (not unchanged or root.get('_bridge_composite') or not motion or not motion.is_file() or cache):
+    # The filename alone cannot identify a motion. Older scenes with no
+    # fingerprint keep their actual animation instead of guessing from disk.
+    needs_export = not unchanged or root.get('_bridge_composite') or not motion or bool(cache)
+    unsafe_source = not needs_export and not _verified(
+        motion, root.get('_bridge_source_digest'), payload, preview)
+    if has_keys and (needs_export or unsafe_source):
         if cache and unchanged:
             detail = '上次文件不可用，将重新导出'
         elif motion and not motion.is_file():
             detail = '原文件已丢失，将从角色导出'
+        elif unsafe_source and root.get('_bridge_source_digest'):
+            detail = '原动作文件已变更，将使用角色当前动作'
         else:
             detail = '烘焙前将导出当前动作到桥中烘焙'
         return _BakeInput('current', '使用 Blender 中的角色动作', detail)
+    if unsafe_source:
+        raise ValueError('无法确认原动作文件，请重新导入 VMD')
     if cache:
         raise ValueError('上次导出的动作文件不可用')
     if not motion:
@@ -319,14 +363,14 @@ class _SourcePreview:
 def _preview_settings(root):
     return (root.mmd_root.bridge_motion, root.get('_bridge_cached_input', ''),
             root.get('_bridge_source_path'), root.get('_bridge_baseline'),
-            root.get('_bridge_generated_source'), root.get('_bridge_composite'))
+            root.get('_bridge_generated_source'), root.get('_bridge_composite'), root.get('_bridge_source_digest'))
 
 
 def _file_stamp(path):
     if path:
         try:
             info = Path(bpy.path.abspath(path)).stat()
-            return info.st_size, info.st_mtime_ns
+            return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
         except OSError:
             pass
     return None
@@ -363,7 +407,7 @@ def _refresh_previews():
             if not motion or _same_source(value, root.get('_bridge_source_path')):
                 bindings = _animation_digest(root, entry.watched, bindings_only=True)
                 if entry.check_curves or bindings != entry.bindings:
-                    entry.source = _sidebar_input(root, motion)
+                    entry.source = _sidebar_input(root, motion, preview=True)
                 entry.bindings = bindings
             elif entry.check_curves:
                 entry.source = _file_input(motion, replacement=True)
@@ -448,6 +492,7 @@ def _history_changed(*_):
 @persistent
 def _clear_previews(*_):
     _previews.clear()
+    _preview_digest.cache_clear()
     if bpy.app.timers.is_registered(_refresh_previews):
         bpy.app.timers.unregister(_refresh_previews)
 
@@ -477,12 +522,12 @@ def start_or_choose(context,root,path,options,from_sidebar=False,targets=None):
     try:
         start(context,root,path,options,from_sidebar,targets)
         return True
-    except bridge_model.NeedModel as error:
+    except bridge_model.NeedModel:
         if bpy.app.background:raise
         import uuid
         _pending_model=dict(token=uuid.uuid4().hex,root=root,scene=context.scene,layer=context.view_layer,
                             motion=path,options=dict(options),sidebar=from_sidebar,targets=list(targets or [root]),
-                            before=signature(root),rig_key=_rig_key(root),reason=str(error),project=bpy.data.filepath,
+                            before=signature(root),rig_key=_rig_key(root),project=bpy.data.filepath,
                             fps=(context.scene.render.fps,context.scene.render.fps_base))
         _schedule_picker()
         return False
@@ -539,22 +584,8 @@ class BridgePickSource(bpy.types.Operator):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
     def draw(self,context):
-        p=_pending_model
-        if p:
-            from unicodedata import east_asian_width
-            width=max(12,min(38,int(context.region.width/max(context.preferences.system.ui_scale,0.5)/8)-6))
-            for line in p['reason'].split('；'):
-                title,sep,detail=line.partition('：')
-                for paragraph in (title+('：' if sep else ''), *detail.split('、')):
-                    row='';units=0
-                    for char in paragraph:
-                        step=2 if east_asian_width(char) in 'WF' else 1
-                        if units+step>width and row:
-                            self.layout.label(text=row);row='';units=0
-                        row+=char;units+=step
-                    if row:self.layout.label(text=row)
-            self.layout.label(text='已保留本次动作和导入设置。')
-            self.layout.label(text='选好模型后直接继续，不必再拖入 VMD。')
+        if _pending_model:
+            self.layout.label(text='没找到原模型，请手动选择。')
     def execute(self,context):
         global _pending_model,_message
         p=_pending_model
@@ -563,7 +594,7 @@ class BridgePickSource(bpy.types.Operator):
             _check_request(context,p)
             start(context,p['root'],p['motion'],p['options'],p['sidebar'],p['targets'],self.filepath)
         except bridge_model.NeedModel as e:
-            p['reason']=str(e);self.report({'WARNING'},str(e));_schedule_picker();return {'CANCELLED'}
+            self.report({'WARNING'},str(e));_schedule_picker();return {'CANCELLED'}
         except Exception as e:
             _pending_model=None;_message=str(e);self.report({'ERROR'},str(e));return {'CANCELLED'}
         _pending_model=None;return {'FINISHED'}
@@ -586,7 +617,8 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
     targets = targets or [root]
     before = signature(root)
     motion = Path(bpy.path.abspath(path)).resolve() if path else None
-    source = _sidebar_input(root, motion, before) if from_sidebar else _file_input(motion)
+    payload = {}
+    source = _sidebar_input(root, motion, before, payload=payload) if from_sidebar else _file_input(motion)
     source_kind = source.kind
     cached = str(source.path) if source_kind == 'cache' else ''
     edited = source_kind == 'current'
@@ -653,24 +685,28 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
         elif cached:
             input_path, source_rate, retained = Path(cached), 60, cached
             tail = max(0, tail-root.get('_bridge_cached_tail_credit',0))
+        source_digest = root.get('_bridge_source_digest', '')
+        input_digest = ''
         if not edited:
             from .bridge_motion_names import normalize
-            input_path=normalize(input_path,folder,rig,aliases,options,wire)
+            raw = payload.pop('raw', None)
+            if raw is None:
+                raw = input_path.read_bytes()
+            input_digest = payload.get('digest') or motion_hash(raw).hexdigest()
+            if not cached:
+                source_digest = input_digest
+            normalized = normalize(input_path, folder, rig, aliases, options, wire, raw=raw, require_match=True)
+            del raw
+            if normalized != input_path:
+                # Private, remapped copy; its hash is not the source identity.
+                input_digest = _file_digest(normalized)
+            input_path = normalized
             options['bone_mapper']='PMX'
-            from .fileio import vmd_bone_mapper
-            mapper = vmd_bone_mapper(options.get('bone_mapper','PMX'), options.get('rename_bones',True),
-                                     options.get('use_underscore',False), options.get('dictionary',''))
-            if wire:
-                from .fileio import bridge_wire_mapper
-                mapper=bridge_wire_mapper(wire)
-            check = VMDImporter(str(input_path), bone_mapper=mapper, use_mirror=options.get('use_mirror',False),
-                                match_only=True, sections={'bone'})
-            if not check.has_data_for(rig.armature(), match_names=True):
-                raise ValueError('原 VMD 中没有匹配该角色的骨骼动作')
-        request = dict(model=str(model), model_export=model_export, name_map=wire,
+        request = dict(model=str(model), model_export=model_export, name_map=wire, input_digest=input_digest,
                        model_stem=choice.path.stem if choice.path else bpy.path.clean_name(root.name),
                        model_title=choice.info['title'] if choice.path else (root.mmd_root.name or root.name), motion=str(motion), input=str(input_path), source_rate=source_rate,
                        rate=rate, tail=tail, preroll=root.mmd_root.bridge_preroll,
+                       cut_buffer=root.mmd_root.bridge_cut_buffer,
                        include_morphs=root in targets,
                        parent=os.getpid(), fallback=fallback, blender=bpy.app.binary_path, edit=edit_request)
         if not from_sidebar:
@@ -694,7 +730,7 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
     _job = dict(rig_key=_rig_key(root),process=process, folder=folder, root=root, scene=context.scene,
                 view_layer=context.view_layer, before=before, options=options, motion=str(motion),
                 scene_fps=(context.scene.render.fps, context.scene.render.fps_base),
-                recipe=dict(cache=retained, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
+                recipe=dict(cache=retained, source_digest=source_digest, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
                             targets=[obj.name for obj in targets]),
                 targets=targets, source_kind=source_kind, source=source)
     if choice.path:
@@ -770,6 +806,7 @@ def apply_result(context, root, path, source, options, targets=None):
         raise ValueError('烘焙 VMD 已保存，动作导入未完成')
     recipe = json.loads(root.get('_bridge_last_recipe','{}'))
     root['_bridge_cached_input'] = recipe.get('cache','')
+    root['_bridge_source_digest'] = recipe.get('source_digest', '')
     root['_bridge_until'] = recipe.get('tail',0)
     root['_bridge_cached_tail_credit'] = recipe.get('credit',0)
     root['_bridge_baked_end'] = recipe.get('end',-1)
@@ -854,7 +891,7 @@ def tick():
             job['options']['bridge_cut_source'] = state.get('cut_source', '')
             root['_bridge_last_options'] = json.dumps(job['options'])
             root['_bridge_pending_load'] = True
-            recipe = dict(job['recipe'],end=state.get('end',-1))
+            recipe = dict(job['recipe'], end=state.get('end', -1), cut_buffers=state.get('cut_buffers', []))
             if state.get('cache'):
                 recipe.update(cache=state['cache'],credit=state.get('credit',0))
             root['_bridge_last_recipe'] = json.dumps(recipe)
@@ -869,6 +906,8 @@ def tick():
             else:
                 apply_result(bpy.context, root, path, job['motion'], job['options'], job['targets'])
                 _message = ('已复用上次烘焙，已载入 ' if state.get('reused') else '烘焙完成，已载入 ') + Path(path).name
+                if recipe['cut_buffers']:
+                    _message += '（已缓冲 %d 处瞬切）' % len(recipe['cut_buffers'])
         elif not job.get('result_handled'):
             reason = job.get('forced_error') or (state.get('message') if state.get('error') else
                                                  '后台进程异常退出：' + state.get('message', '等待启动'))
@@ -918,7 +957,7 @@ def shutdown(*_):
 
 def register():
     bpy.types.WindowManager.mmd_tools_bridge_show_settings = bpy.props.BoolProperty(
-        name='烘焙设置', description='展开或收起模型、动作、帧率、首姿预热和尾部补帧设置', options={'SKIP_SAVE'}, default=False)
+        name='烘焙设置', description='展开或收起模型、动作、帧率、预热、补帧和瞬切缓冲设置', options={'SKIP_SAVE'}, default=False)
     bpy.app.handlers.load_pre.append(shutdown)
     bpy.app.handlers.load_post.append(_upgrade_legacy_baselines)
     bpy.app.handlers.depsgraph_update_post.append(_animation_updated)
@@ -1094,6 +1133,7 @@ def draw(layout, context):
         settings.prop(props, 'bridge_rate', text='物理采样率')
         settings.prop(props, 'bridge_preroll', text='首姿预热')
         settings.prop(props, 'bridge_tail', text='尾部补帧')
+        settings.prop(props, 'bridge_cut_buffer')
         result = root.get('_bridge_last_file')
         if result:
             if not pending:

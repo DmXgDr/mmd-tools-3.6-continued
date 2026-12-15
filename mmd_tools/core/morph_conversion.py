@@ -1,5 +1,7 @@
 """Build editable vertex keys from PMX bone and group morphs."""
 from contextlib import contextmanager, ExitStack
+from uuid import uuid4
+from mmd_tools.utils import uniqueName
 
 import bpy
 import numpy as np
@@ -122,6 +124,38 @@ def _group_offsets(meshes, morph):
     return result
 
 
+_PAIR = '_mmd_vertex_conversion_pair_v1'
+
+
+def _plan_names(root, meshes, kind, names, suffix):
+    sources = getattr(root, kind)
+    existing = {m.name for m in root.vertex_morphs}
+    existing.update(k.name for o in meshes if o.data.shape_keys for k in o.data.shape_keys.key_blocks)
+    reserved = existing | {m.name for attr in ('bone_morphs', 'group_morphs', 'material_morphs', 'uv_morphs')
+                           for m in getattr(root, attr)}
+    planned, skipped = [], []
+    for name in names:
+        source = sources[name]
+        token = source.get(_PAIR)
+        if token:
+            # A recognizable suffix is never proof of an earlier conversion.
+            matches = [m for m in root.vertex_morphs if m.get(_PAIR) == token]
+            if (len(matches) != 1 or sum(m.get(_PAIR) == token for m in sources) != 1
+                    or matches[0].name == name):
+                skipped.append(name)
+                continue
+            planned.append((name, matches[0].name, None))
+        else:
+            if not name or name in existing or len(name.encode('utf8')) > 63:
+                skipped.append(name)
+                continue
+            renamed = uniqueName(name + suffix, reserved)
+            reserved.add(renamed)
+            existing.add(name)
+            planned.append((name, name, renamed))
+    return planned, skipped
+
+
 def convert(context, rig, kind, names):
     root = rig.rootObject().mmd_root
     sources = getattr(root, kind)
@@ -134,6 +168,9 @@ def convert(context, rig, kind, names):
         raise ValueError('此模型与其他角色共享网格。请先将网格设为单用户，再转换表情。')
     if any(data.library for data in [rig.rootObject(), *meshes, *data_set]):
         raise ValueError('链接的模型数据只读。')
+    targets, skipped = _plan_names(root, meshes, kind, names, suffix)
+    if not targets:
+        return skipped
     bound = rig.morph_slider.placeholder(binded=True)
     settings = root.morph_panel_show_settings
     def refresh_binding():
@@ -144,11 +181,8 @@ def convert(context, rig, kind, names):
     # Finish validation and sample every shape before changing the original rig.
     with ExitStack() as scratch:
         sample = scratch.enter_context(_bone_sampler(context, rig, meshes)) if bone else None
-        for name in names:
+        for name, target, renamed in targets:
             source = sources[name]
-            target = name[:-1] if name.endswith(suffix) else name
-            if not target or (target == name and name + suffix in sources):
-                raise ValueError('表情名称冲突：' + name)
             offsets = sample(source) if bone else _group_offsets(meshes, source)
             if not offsets:
                 raise ValueError('表情没有可转换的网格：' + name)
@@ -162,7 +196,7 @@ def convert(context, rig, kind, names):
                         raise ValueError('共享网格的实例产生了不同的变形：' + obj.name)
                 else:
                     unique[obj.data] = (obj, delta)
-            plans.append((name, target, list(unique.values())))
+            plans.append((name, target, renamed, list(unique.values())))
 
     old_type, old_index = root.active_morph_type, root.active_morph
     frame = root.display_item_frames.get('表情')
@@ -176,13 +210,13 @@ def convert(context, rig, kind, names):
         undo.callback(setattr, root, 'active_morph', old_index)
         undo.callback(setattr, root, 'active_morph_type', old_type)
         try:
-            for name, target, changes in plans:
+            for name, target, renamed, changes in plans:
                 source = sources[name]
                 mixed = not bone and any(ref.morph_type != 'vertex_morphs' for ref in source.data)
-                if name == target:
+                if renamed is not None:
                     # Pure morphs can keep using the original animated slider.
                     # Mixed groups retain the full animated group on the suffixed slider.
-                    rename_morph(source, name + suffix, rename_slider=mixed)
+                    rename_morph(source, renamed, rename_slider=mixed)
                     undo.callback(rename_morph, source, name, rename_slider=mixed)
                 for obj, delta in changes:
                     if not obj.data.shape_keys:
@@ -193,6 +227,8 @@ def convert(context, rig, kind, names):
                     if key is None:
                         key = obj.shape_key_add(name=target, from_mix=False)
                         undo.callback(_remove_new_key, obj, key)
+                        if key.name != target:
+                            raise ValueError('无法保留表情原名：' + target)
                     else:
                         undo.callback(key.data.foreach_set, 'co', _coords(key.data).ravel())
                     xyz = _coords(key.relative_key.data) + delta
@@ -203,6 +239,9 @@ def convert(context, rig, kind, names):
                     meta = root.vertex_morphs.add()
                     undo.callback(root.vertex_morphs.remove, index)
                     meta.name, meta.name_e, meta.category = target, source.name_e, source.category
+                    if renamed is not None:
+                        source[_PAIR] = meta[_PAIR] = uuid4().hex
+                        undo.callback(source.__delitem__, _PAIR)
                 if frame and not any(i.type == 'MORPH' and i.morph_type == 'vertex_morphs'
                                      and i.name == target for i in frame.data):
                     idx = len(frame.data)
@@ -234,3 +273,4 @@ def convert(context, rig, kind, names):
                 obj.show_only_shape_key = show_only
         undo.pop_all()
     context.view_layer.update()
+    return skipped

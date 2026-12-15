@@ -26,8 +26,39 @@ class FnCamera:
         return obj.type == 'EMPTY' and obj.mmd_type == 'CAMERA'
 
     @staticmethod
-    def add_drivers(camera_object: bpy.types.Object):
+    def _bind_sensor(camera_object, target):
+        # A direct Camera.sensor_height -> Camera.lens dependency is cyclic
+        # in Blender 3.6. Resolve the evaluated height on the MMD rig instead.
+        root = camera_object.parent
+        sensors = root.mmd_camera.sensors
+        link = next((item for item in sensors if item.camera == camera_object), None)
+        if link is None:
+            link = next((item for item in sensors if item.camera is None), None)
+            if link is None:
+                link = sensors.add()
+            link.camera = camera_object
+            root.update_tag()
+        target.id_type = 'OBJECT'
+        target.id = root
+        target.data_path = link.path_from_id('height')
+
+    @staticmethod
+    def add_drivers(camera_object: bpy.types.Object, *, missing_only=False):
+        def has_channel(owner, path, index):
+            ad = owner.animation_data
+            if ad is None:
+                return False
+            index = max(0, index)
+            if ad.drivers.find(path, index=index):
+                return True
+            if ad.action and ad.action.fcurves.find(path, index=index):
+                return True
+            return any(strip.action and strip.action.fcurves.find(path, index=index)
+                       for track in ad.nla_tracks for strip in track.strips)
+
         def __add_driver(id_data: bpy.types.ID, data_path: str, expression: str, index:int = -1):
+            if missing_only and has_channel(id_data, data_path, index):
+                return
             d = id_data.driver_add(data_path, index).driver
             d.type = 'SCRIPTED'
             if '$empty_distance' in expression:
@@ -58,9 +89,7 @@ class FnCamera:
                 v = d.variables.new()
                 v.name = 'sensor_height'
                 v.type = 'SINGLE_PROP'
-                v.targets[0].id_type = 'CAMERA'
-                v.targets[0].id = camera_object.data
-                v.targets[0].data_path = 'sensor_height'
+                FnCamera._bind_sensor(camera_object, v.targets[0])
                 expression = expression.replace('$sensor_height', v.name)
 
             d.expression = expression
@@ -73,7 +102,7 @@ class FnCamera:
     @staticmethod
     def remove_drivers(camera_object: bpy.types.Object):
         camera_object.data.driver_remove('ortho_scale')
-        camera_object.driver_remove('rotation_euler')
+        camera_object.driver_remove('rotation_euler', 1)
         camera_object.data.driver_remove('type')
         camera_object.data.driver_remove('lens')
 
@@ -81,16 +110,33 @@ class MigrationFnCamera:
     @staticmethod
     def update_mmd_camera():
         for camera_object in bpy.data.objects:
-            if camera_object.type != 'CAMERA':
+            if not FnCamera.is_mmd_camera(camera_object):
                 continue
-
-            root_object = FnCamera.find_root(camera_object)
-            if root_object is None:
-                # It's not a MMD Camera
+            data = camera_object.data
+            if data.library or camera_object.library or camera_object.parent.library:
                 continue
+            FnCamera.add_drivers(camera_object, missing_only=True)
+            if not data.animation_data:
+                continue
+            # Only replace the legacy MMD self-reference. Do not regenerate
+            # drivers: a rig may have custom lens, roll and focus controls.
+            curve = data.animation_data.drivers.find('lens')
+            if not curve or curve.driver.type != 'SCRIPTED':
+                continue
+            driver = curve.driver
+            if driver.expression != 'sensor_height/tan(angle/2)/2':
+                continue
+            angle = driver.variables.get('angle')
+            sensor = driver.variables.get('sensor_height')
+            if (not angle or angle.type != 'SINGLE_PROP' or angle.targets[0].id != camera_object.parent
+                    or angle.targets[0].data_path != 'mmd_camera.angle'
+                    or not sensor or sensor.type != 'SINGLE_PROP'):
+                continue
+            target = sensor.targets[0]
+            if target.id == data and target.data_path == 'sensor_height':
+                FnCamera._bind_sensor(camera_object, target)
+                data.update_tag()
 
-            FnCamera.remove_drivers(camera_object)
-            FnCamera.add_drivers(camera_object)
 
 class MMDCamera:
     def __init__(self, obj):

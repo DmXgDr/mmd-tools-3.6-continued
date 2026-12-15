@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import struct
+import tempfile
 import os
 import logging
 
@@ -141,6 +142,10 @@ class FileWriteStream(FileStream):
     def __init__(self, path, pmx_header=None):
         self.__fout = open(path, 'wb')
         FileStream.__init__(self, path, self.__fout, pmx_header)
+
+    def flush(self):
+        self.__fout.flush()
+        os.fsync(self.__fout.fileno())
 
     def __writeIndex(self, index, size, typedict):
         if size in typedict :
@@ -1635,9 +1640,20 @@ def load(path):
         return model
 
 def save(path, model, add_uv_count=0):
-    with FileWriteStream(path) as fs:
-        header = Header(model)
-        header.additional_uvs = max(0, min(4, add_uv_count)) # UV1~UV4
-        header.save(fs)
-        fs.setHeader(header)
-        model.save(fs)
+    # Keep relative textures relative to the final directory. Never truncate
+    # the destination if serialization, flushing or replacement fails.
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(dir=folder, prefix='.mmd-pmx-', suffix='.tmp')
+    try:
+        os.close(fd)
+        with FileWriteStream(temporary) as fs:
+            header = Header(model)
+            header.additional_uvs = max(0, min(4, add_uv_count)) # UV1~UV4
+            header.save(fs)
+            fs.setHeader(header)
+            model.save(fs)
+            fs.flush()
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

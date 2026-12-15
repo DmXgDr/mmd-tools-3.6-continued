@@ -16,6 +16,7 @@ from mmd_tools.core.camera import MMDCamera
 from mmd_tools.core.lamp import MMDLamp
 from mmd_tools.core.vmd.importer import _FnBezier
 from mmd_tools.core.vmd.morph_limits import limited_weights
+from .nla_export import evaluated_actions
 
 
 class MorphConflict(ValueError):
@@ -193,6 +194,13 @@ class VMDExporter:
         self.__frame_end = float('inf')
         self.__bone_converter_cls = vmd.importer.BoneConverter
         self.__ik_fcurves = {}
+        self._sampled = {}
+
+    def _action(self, owner):
+        if owner in self._sampled:
+            return self._sampled[owner]
+        ad = owner.animation_data
+        return ad.action if ad else None
 
     def __boneFrameKeys(self, curves):
         first_channel = curves[0].aligned_coordinates()
@@ -307,8 +315,8 @@ class VMDExporter:
     def __exportBoneAnimation(self, armObj):
         if armObj is None:
             return None
-        animation_data = armObj.animation_data
-        if animation_data is None or animation_data.action is None:
+        action = self._action(armObj)
+        if action is None:
             logging.warning('[WARNING] armature "%s" has no animation data', armObj.name)
             return None
 
@@ -317,7 +325,7 @@ class VMDExporter:
         anim_bones = {}
         rePath = re.compile(r'^pose\.bones\["(.+)"\]\.([a-z_]+)$')
         prop_rotation_map = {'QUATERNION':'rotation_quaternion', 'AXIS_ANGLE':'rotation_axis_angle'}
-        for fcurve in animation_data.action.fcurves:
+        for fcurve in action.fcurves:
             m = rePath.match(fcurve.data_path)
             if m is None:
                 continue
@@ -388,8 +396,8 @@ class VMDExporter:
         if meshObj.data.shape_keys is None:
             logging.warning('[WARNING] mesh "%s" has no shape keys', meshObj.name)
             return None
-        animation_data = meshObj.data.shape_keys.animation_data
-        if animation_data is None or animation_data.action is None:
+        action = self._action(meshObj.data.shape_keys)
+        if action is None:
             logging.warning('[WARNING] mesh "%s" has no animation data', meshObj.name)
             return None
 
@@ -408,7 +416,7 @@ class VMDExporter:
                 return None
 
         rePath = re.compile(r'^key_blocks\[(.+)\]\.value$')
-        for fcurve in animation_data.action.fcurves:
+        for fcurve in action.fcurves:
             m = rePath.match(fcurve.data_path)
             if m is None:
                 continue
@@ -453,9 +461,9 @@ class VMDExporter:
 
         root = armObj.parent
         if getattr(root, 'mmd_type', None) == 'ROOT':
-            animation_data = root.animation_data
-            if animation_data and animation_data.action:
-                for fcurve in animation_data.action.fcurves:
+            action = self._action(root)
+            if action:
+                for fcurve in action.fcurves:
                     if fcurve.data_path == 'mmd_root.show_meshes':
                         prop_curves[0].setFCurve(fcurve)
                         break
@@ -496,9 +504,9 @@ class VMDExporter:
         data.append(camera.location.y)
         cam_curves = [_FCurve(i) for i in data] # x, y, z, rx, ry, rz, fov, persp, distance
 
-        animation_data = mmd_cam.animation_data
-        if animation_data and animation_data.action:
-            for fcurve in animation_data.action.fcurves:
+        action = self._action(mmd_cam)
+        if action:
+            for fcurve in action.fcurves:
                 if fcurve.data_path == 'location': # x, y, z
                     cam_curves[fcurve.array_index].setFCurve(fcurve)
                 elif fcurve.data_path == 'rotation_euler': # rx, ry, rz
@@ -508,9 +516,9 @@ class VMDExporter:
                 elif fcurve.data_path == 'mmd_camera.is_perspective': # persp
                     cam_curves[7].setFCurve(fcurve)
 
-        animation_data = camera.animation_data
-        if animation_data and animation_data.action:
-            for fcurve in animation_data.action.fcurves:
+        action = self._action(camera)
+        if action:
+            for fcurve in action.fcurves:
                 if fcurve.data_path == 'location' and fcurve.array_index == 1: # distance
                     cam_curves[8].setFCurve(fcurve)
 
@@ -556,15 +564,15 @@ class VMDExporter:
         data = list(lamp.data.color) + list(lamp.location)
         lamp_curves = [_FCurve(i) for i in data] # r, g, b, x, y, z
 
-        animation_data = lamp.data.animation_data
-        if animation_data and animation_data.action:
-            for fcurve in animation_data.action.fcurves:
+        action = self._action(lamp.data)
+        if action:
+            for fcurve in action.fcurves:
                 if fcurve.data_path == 'color': # r, g, b
                     lamp_curves[fcurve.array_index].setFCurve(fcurve)
 
-        animation_data = lamp.animation_data
-        if animation_data and animation_data.action:
-            for fcurve in animation_data.action.fcurves:
+        action = self._action(lamp)
+        if action:
+            for fcurve in action.fcurves:
                 if fcurve.data_path == 'location': # x, y, z
                     lamp_curves[3+fcurve.array_index].setFCurve(fcurve)
 
@@ -579,6 +587,19 @@ class VMDExporter:
 
 
     def export(self, **args):
+        scene = bpy.context.scene
+        limited = args.get('use_frame_range', False)
+        self.__frame_start = scene.frame_start if limited else 1
+        self.__frame_end = scene.frame_end if limited else float('inf')
+        with evaluated_actions(scene, args, self.__frame_start, self.__frame_end) as sampled:
+            self._sampled = sampled
+            try:
+                self._write(args)
+            finally:
+                self._sampled = {}
+                self.__ik_fcurves.clear()
+
+    def _write(self, args):
         armature = args.get('armature', None)
         mesh = args.get('mesh', None)
         camera = args.get('camera', None)
@@ -587,12 +608,8 @@ class VMDExporter:
 
         self.__scale = args.get('scale', 1.0)
 
-        if args.get('use_frame_range', False):
-            self.__frame_start = bpy.context.scene.frame_start
-            self.__frame_end = bpy.context.scene.frame_end
-
-        if args.get('use_pose_mode', False):
-            self.__bone_converter_cls = vmd.importer.BoneConverterPoseMode
+        self.__bone_converter_cls = (vmd.importer.BoneConverterPoseMode if args.get('use_pose_mode', False)
+                                     else vmd.importer.BoneConverter)
 
         if armature or mesh or args.get('morph_meshes'):
             vmdFile = vmd.File()
@@ -617,7 +634,6 @@ class VMDExporter:
             else:
                 vmdFile.shapeKeyAnimation = self.__exportMorphAnimation(mesh, args.get('use_morph_limits', False))
             vmdFile.propertyAnimation = self.__exportPropertyAnimation(armature)
-            vmdFile.save(filepath=filepath)
 
         elif camera or lamp:
             vmdFile = vmd.File()
@@ -625,5 +641,11 @@ class VMDExporter:
             vmdFile.header.model_name = u'カメラ・照明'
             vmdFile.cameraAnimation = self.__exportCameraAnimation(camera)
             vmdFile.lampAnimation = self.__exportLampAnimation(lamp)
-            vmdFile.save(filepath=filepath)
+        else:
+            raise ValueError('请选择要导出动作的对象。')
 
+        if not (any((vmdFile.boneAnimation or {}).values()) or
+                any((vmdFile.shapeKeyAnimation or {}).values()) or
+                vmdFile.propertyAnimation or vmdFile.cameraAnimation or vmdFile.lampAnimation):
+            raise ValueError('没有可导出的关键帧，未写入 VMD。')
+        vmdFile.save(filepath=filepath)

@@ -1,5 +1,6 @@
 """Binary character-track timing shared by Blender and the standalone worker."""
 import struct
+import hashlib
 import math
 import sys
 from array import array
@@ -7,6 +8,14 @@ from bisect import bisect_left
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+
+
+def motion_hash(data=b'', expected=''):
+    # Blender's bundled Python can be slow at SHA-256 on large baked VMDs.
+    # Read existing 64-character SHA-256 cache filenames as before.
+    if len(expected) == 64:
+        return hashlib.sha256(data)
+    return hashlib.blake2b(data, digest_size=16)
 
 
 def output_sample_rate(setting, convert_to_60fps):

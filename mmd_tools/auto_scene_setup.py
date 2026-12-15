@@ -33,8 +33,12 @@ def _animation_ends(owner):
         return
     tracks = list(animation.nla_tracks) if animation.use_nla else []
     solo = any(t.is_solo for t in tracks)
-    if animation.action and not solo and animation.action.fcurves:
-        yield animation.action.curve_frame_range[1]
+    if animation.action and not solo:
+        for curve in animation.action.fcurves:
+            if curve.mute or (curve.group and curve.group.mute):
+                continue
+            if curve.keyframe_points or curve.sampled_points:
+                yield curve.range()[1]
     for track in tracks:
         if track.mute or (solo and not track.is_solo):
             continue
@@ -44,10 +48,93 @@ def _animation_ends(owner):
                 yield strip.frame_end
 
 
-def setupFrameRanges(end_only=True, skip_unused=True):
-    """Compatibility arguments retained; both UI entry points update only end."""
+def _playback_objects(view_layer):
+    """Collect render-enabled paths. A second visible link still counts.
+
+    Do not test visible_get() on a character: a VMD display key can hide it
+    at the current frame without changing the duration of the performance.
+    """
+    objects = set()
+    def visit(layer):
+        if layer.exclude or layer.collection.hide_render:
+            return
+        objects.update(layer.collection.objects)
+        for child in layer.children:
+            visit(child)
+    visit(view_layer.layer_collection)
+    # An instanced collection may itself be excluded from the view layer.
+    seen = set()
+    def instance(collection):
+        if collection is None or collection in seen or collection.hide_render:
+            return
+        seen.add(collection)
+        for obj in collection.objects:
+            objects.add(obj)
+            if obj.instance_type == 'COLLECTION' and not obj.hide_render:
+                instance(obj.instance_collection)
+        for child in collection.children:
+            instance(child)
+    for obj in tuple(objects):
+        if obj.instance_type == 'COLLECTION' and not obj.hide_render:
+            instance(obj.instance_collection)
+    return objects
+
+
+def _playback_owners(scene, view_layer, imported):
+    """Pick the performers and shot, not every keyed ID in a stage file."""
+    from .core.model import Model
+
+    objects = _playback_objects(view_layer)
+    cameras = {marker.camera for marker in scene.timeline_markers if marker.camera}
+    if scene.camera:
+        cameras.add(scene.camera)
+    # Include a camera/light that was explicitly targeted, even if it isn't
+    # currently the active shot. Only use final bindings after a batch import.
+    objects.update(imported)
+    roots = {obj for obj in objects if obj.mmd_type == 'ROOT'}
+    shot = any(cam.parent and cam.parent.mmd_type == 'CAMERA' for cam in cameras)
+    if not (imported or roots or shot or any(o.mmd_type == 'LIGHT' for o in objects)):
+        # Preserve the general range tool for projects without MMD animation.
+        return _scene_animation_owners(scene)
+
+    owners = set()
+    def add(obj):
+        owners.add(obj)
+        if obj.data:
+            owners.add(obj.data)
+            keys = getattr(obj.data, 'shape_keys', None)
+            if keys:
+                owners.add(keys)
+
+    for cam in cameras:
+        add(cam)
+        if cam.parent and cam.parent.mmd_type == 'CAMERA':
+            add(cam.parent)
+    for obj in objects:
+        if obj in imported:
+            add(obj)
+            if obj.parent and obj.parent.mmd_type in {'CAMERA', 'LIGHT'}:
+                add(obj.parent)
+        if obj.mmd_type in {'ROOT', 'LIGHT'}:
+            add(obj)
+        elif obj.type in {'LIGHT', 'LAMP'} and obj.parent and obj.parent.mmd_type == 'LIGHT':
+            add(obj)
+        elif obj.type in {'MESH', 'ARMATURE'}:
+            root = Model.findRoot(obj)
+            if root in roots:
+                add(obj)
+            elif root is None and not obj.hide_render and (not shot or obj.type == 'ARMATURE'):
+                # Standalone model/prop editing also uses regular Blender
+                # objects. A staged MMD shot is timed by actors and cameras.
+                add(obj)
+    return owners
+
+
+def setupFrameRanges(end_only=True, skip_unused=True, *, imported=()):
+    """Both entry points use the same playback clock and retain start frames."""
     scene = bpy.context.scene
-    end = max((frame for owner in _scene_animation_owners(scene) for frame in _animation_ends(owner)), default=scene.frame_start)
+    owners = _playback_owners(scene, bpy.context.view_layer, imported)
+    end = max((frame for owner in owners for frame in _animation_ends(owner)), default=scene.frame_start)
     set_scene_end(scene, end)
 
 
