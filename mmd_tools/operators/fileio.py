@@ -10,6 +10,7 @@ import time
 import math
 
 import bpy
+from .. import diagnostics as diag
 from bpy.types import Operator
 from bpy.types import OperatorFileListElement
 from bpy_extras.io_utils import ImportHelper, ExportHelper
@@ -198,6 +199,7 @@ class ImportPmx(Operator, ImportHelper, PreferencesMixin):
         default=False,
         )
 
+    @diag.operation('导入 PMX / PMD 模型','model_in')
     def execute(self, context):
         try:
             self.__translator = DictionaryEnum.get_translator(self.dictionary)
@@ -208,10 +210,12 @@ class ImportPmx(Operator, ImportHelper, PreferencesMixin):
             elif self.filepath:
                 self._do_execute(context)
         except (pmx.InvalidFileError, pmx.UnsupportedVersionError, pmd.InvalidFileError, pmd.UnsupportedVersionError) as e:
+            diag.record('导入 PMX / PMD 模型',group='model_in')
             self.report({'ERROR'}, '模型文件无法读取：%s：%s' % (os.path.basename(self.filepath), e))
             return {'CANCELLED'}
         except Exception as e:
             err_msg = traceback.format_exc()
+            diag.record('导入 PMX / PMD 模型',group='model_in')
             self.report({'ERROR'}, err_msg)
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -224,7 +228,7 @@ class ImportPmx(Operator, ImportHelper, PreferencesMixin):
             logger.addHandler(handler)
         try:
             importer_cls = pmx_importer.PMXImporter
-            if re.search('\.pmd$', self.filepath, flags=re.I):
+            if re.search(r'\.pmd$', self.filepath, flags=re.I):
                 importer_cls = pmd_importer.PMDImporter
 
             importer_cls().execute(
@@ -437,6 +441,13 @@ class VmdImport:
                 if len(paths)>1:layout.label(text=os.path.basename(path),icon='FILE')
                 for i,line in enumerate(vmd_profiles.mismatch_lines(context,path,requested)):
                     layout.label(text=line,icon='ERROR' if i==0 else 'BLANK1')
+        # No speculation on opening a file browser, browsing cameras,
+        # importing expressions, multiple files, redoing, or ordinary VMD import.
+        if (getattr(self,'bridge_bake',False) and not getattr(self,'bridge_result_file','')
+                and len(paths)==1 and 'bone' in channels and 'MOTION' in modes):
+            bridge_bake.preview_import(bridge_bake.eligible_target(context,self,paths))
+        else:
+            bridge_bake.dismiss_import_preview()
         if paths and not modes:return
         if not paths and not modes:
             layout.label(text='请先选中角色或相机；以下为通用设置', icon='INFO')
@@ -548,6 +559,7 @@ class VmdImport:
             if abs(scene_fps - target_fps) > .0001:
                 layout.label(text=f'场景 {scene_fps:.4g} fps，播放速度 {scene_fps / target_fps:.4g} 倍', icon='INFO')
 
+    @diag.operation('导入 VMD','motion_in')
     def execute(self, context):
         from ..core.vmd.import_transaction import ImportTransaction
         from . import bridge_bake
@@ -556,10 +568,13 @@ class VmdImport:
         try:
             plans = [(path, vmd_profiles.route(context, self.bridge_result_file or path, requested, strict=True))
                      for path in paths]
-        except ValueError as error:
+        except (ValueError,OSError) as error:
+            bridge_bake.dismiss_import_preview()
+            diag.record('识别 VMD 内容',error,group='motion_in')
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         if not any(mode for _, mode in plans):
+            bridge_bake.dismiss_import_preview()
             self.report({'WARNING'}, vmd_profiles.unmatched_message(context, paths, requested))
             return {'CANCELLED'}
         if (self.bridge_bake and not self.bridge_result_file and len(plans) == 1 and plans[0][1] == 'MOTION'
@@ -574,8 +589,13 @@ class VmdImport:
                 self.report({'INFO'}, '已开始后台烘焙，可在 MMD 侧栏查看进度' if started else '请选择原模型，随后继续本次导入')
                 return {'FINISHED'}
             except Exception as error:
+                if not getattr(error,'_mmd_reported',False):
+                    diag.record('从 VMD 启动烘焙',error)
                 self.report({'ERROR'}, str(error))
                 return {'CANCELLED'}
+            finally:
+                bridge_bake.dismiss_import_preview()
+        bridge_bake.dismiss_import_preview()
         transaction = None
         pending_sources = {}
         display_policies = {}
@@ -596,8 +616,10 @@ class VmdImport:
                 if result == {'FINISHED'}:
                     transaction.commit()
         except Exception as error:
+            diag.record('回导烘焙 VMD' if self.bridge_result_file else '导入 VMD',error,
+                        group='bridge' if self.bridge_result_file else 'motion_in')
             logging.exception('VMD import failed; restoring the previous animation')
-            message = '动作导入失败，已恢复导入前状态' if transaction and transaction.restored else '动作导入失败，请检查系统控制台中的详细信息'
+            message = '动作导入失败，已恢复导入前状态' if transaction and transaction.restored else '动作导入失败，可在 MMD 侧栏导出错误日志'
             self.report({'ERROR'}, '%s：%s' % (message, error))
             return {'CANCELLED'}
         finally:
@@ -652,6 +674,7 @@ class VmdImport:
         motion_sources = {}
         source_digests = {}
         assigned_paths = {}
+        group = False
         for filepath, mode in plans:
             if mode is None:
                 self.report({'WARNING'}, '跳过 ' + os.path.basename(filepath) + '：' + ''.join(vmd_profiles.mismatch_lines(context,filepath,vmd_profiles.operator_mode(self))))
@@ -762,13 +785,18 @@ class VmdImport:
                 finally:
                     if revisit_pose:
                         scene.frame_set(frame, subframe=subframe)
+            # Defer intermediate updates only for one plain bridge result.
+            from ..core.vmd.import_options import can_group_pose_reset
+            group = (bool(self.bridge_result_file) and not self.use_NLA and not self.use_pose_mode
+                     and len(plans) == 1 and len(compatible_armatures) == 1 and len(root_members) <= 1
+                     and can_group_pose_reset(context, next(iter(compatible_armatures))))
             for root, members in root_members.items():
                 if include_face and root not in cleared_faces and any(
                         importer.has_data_for(o, match_names=True) for o in members & morph_cut_targets):
-                    retired_actions.update(clear_model_motion(context, root, bones=False))
+                    retired_actions.update(clear_model_motion(context, root, bones=False, group=group))
                     cleared_faces.add(root)
             for armature in compatible_armatures - cleared_arms:
-                retired_actions.update(clear_armature_motion(context, armature))
+                retired_actions.update(clear_armature_motion(context, armature, group=group))
             cleared_arms.update(compatible_armatures)
             # Redirect the selection only after a valid camera VMD is parsed.
             # Wrong/empty files and a cancelled dialog leave selection alone.
@@ -837,7 +865,11 @@ class VmdImport:
         if update_scene:
             auto_scene_setup.setupFrameRanges(imported=imported_targets)
             auto_scene_setup.setupFps(preserve_60=False,convert_to_60fps=target_60)
-        context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
+        # A successful single bridge import with a display policy always
+        # evaluates the scene just after applying that policy in execute().
+        # Don't evaluate the same frame twice before returning to Blender.
+        if not (group and display_policies and not self.import_motion_audio):
+            context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
         audio_path = None
         if self.import_motion_audio and motion_audio_paths:
             from ..audio_transfer import resolve_motion_audio, AudioError
@@ -853,7 +885,9 @@ class VmdImport:
             try:
                 replacement.stage_file(audio_path, motion_audio_start)
                 replacement.commit()
+                diag.clear('audio')
             except Exception as exc:
+                diag.record('导入动作的配套音频',exc,group='audio')
                 replacement.rollback()
                 self.report({'WARNING'}, '动作已导入，音频未导入：' + str(exc))
         for root, source_path in motion_sources.items():
@@ -869,6 +903,8 @@ class VmdImport:
         return ImportHelper.invoke(self, context, event)
 
     def cancel(self, context):
+        from . import bridge_bake
+        bridge_bake.dismiss_import_preview()
         self.restore_preferences_on_cancel()
 
 _common_vmd_settings = {'margin', 'use_mirror', 'use_NLA', 'update_scene_settings', 'convert_to_60fps'}
@@ -982,6 +1018,7 @@ class ImportVpd(Operator, ImportHelper, PreferencesMixin):
             layout.prop(self, 'dictionary')
         layout.prop(self, 'use_pose_mode')
 
+    @diag.operation('导入 VPD 姿势','pose_in')
     def execute(self, context):
         selected_objects = set(context.selected_objects)
         for i in frozenset(selected_objects):
@@ -1098,6 +1135,7 @@ class ExportPmx(Operator, ExportHelper, PreferencesMixin):
         obj = context.active_object
         return obj in context.selected_objects and mmd_model.Model.findRoot(obj)
 
+    @diag.operation('导出 PMX 模型','model_out')
     def execute(self, context):
         requested = self.filepath
         folder = os.path.dirname(requested)
@@ -1134,6 +1172,7 @@ class ExportPmx(Operator, ExportHelper, PreferencesMixin):
                 if self._do_execute(context, root) == {'CANCELLED'}:
                     return {'CANCELLED'}
         except Exception:
+            diag.record('导出 PMX 模型',group='model_out')
             self.report({'ERROR'}, traceback.format_exc())
             return {'CANCELLED'}
         finally:
@@ -1256,6 +1295,7 @@ class ExportVmd(Operator, ExportHelper, PreferencesMixin):
 
         return False
 
+    @diag.operation('导出 VMD','motion_out')
     def execute(self, context):
         params = {
             'filepath':self.filepath,
@@ -1300,11 +1340,13 @@ class ExportVmd(Operator, ExportHelper, PreferencesMixin):
             vmd_exporter.VMDExporter().export(**params)
             logging.info(' Finished exporting motion in %f seconds.', time.time() - start_time)
         except ValueError as exc:
+            diag.record('导出 VMD',group='motion_out')
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         except Exception as e:
             err_msg = traceback.format_exc()
             logging.error(err_msg)
+            diag.record('导出 VMD',group='motion_out')
             self.report({'ERROR'}, err_msg)
             return {'CANCELLED'}
 
@@ -1394,6 +1436,7 @@ class ExportVpd(Operator, ExportHelper, PreferencesMixin):
             if self.pose_type == 'ACTIVE':
                 layout.prop(self, 'pose_index')
 
+    @diag.operation('导出 VPD 姿势','pose_out')
     def execute(self, context):
         params = {
             'filepath':self.filepath,
@@ -1421,6 +1464,7 @@ class ExportVpd(Operator, ExportHelper, PreferencesMixin):
         except Exception as e:
             err_msg = traceback.format_exc()
             logging.error(err_msg)
+            diag.record('导出 VPD 姿势',group='pose_out')
             self.report({'ERROR'}, err_msg)
             return {'CANCELLED'}
         return {'FINISHED'}

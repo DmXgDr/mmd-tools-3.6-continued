@@ -21,6 +21,15 @@ class _PackedBoneAnimation(dict):
             stream.write(track)
 
 
+def active_tracks(ad):
+    """Match the NLA stack Blender actually evaluates, including solo mode."""
+    if not ad or not ad.use_nla:
+        return [], False
+    tracks = list(ad.nla_tracks)
+    solo = any(track.is_solo for track in tracks)
+    return [t for t in tracks if not t.mute and (not solo or t.is_solo)], solo
+
+
 def channels(owner, *, end_only=False, only=None):
     """Collect paths and authored times; dense bone samples need only their end."""
     result = defaultdict(set)
@@ -33,29 +42,30 @@ def channels(owner, *, end_only=False, only=None):
                 if only is not None and curve.data_path != only:
                     continue
                 if not curve.mute and not (curve.group and curve.group.mute):
-                    channel = result[curve.data_path]
-                    if end_only and strip_end is not None:
-                        # strip_times includes the strip's whole span, even for
-                        # repeated, reversed or empty action curves.
-                        channel.add(strip_end)
-                        continue
                     points = curve.keyframe_points or curve.sampled_points
+                    if not points and not curve.modifiers:
+                        continue
+                    channel = result[curve.data_path]
+                    if end_only:
+                        # FCURVE.range() reads the bounds of both keyed and
+                        # sampled curves. Do not copy millions of XY pairs to
+                        # Python just to keep the last X value of each curve.
+                        if strip_end is not None:
+                            channel.add(strip_end)
+                        elif points:
+                            channel.add(curve.range()[1])
+                        continue
                     if len(points) >= 32:
                         coords = array('f', [0]) * (len(points) * 2)
                         points.foreach_get('co', coords)
                         times = coords[::2]
                     else:
                         times = [p.co.x for p in points]
-                    if end_only:
-                        if times:
-                            channel.add(max(times))
-                    else:
-                        channel.update(timeline(times))
-    collect(ad.action, lambda keys: keys)
-    tracks = [t for t in ad.nla_tracks if not t.mute] if ad.use_nla else []
+                    channel.update(timeline(times))
+    tracks, solo = active_tracks(ad)
+    if not solo:
+        collect(ad.action, lambda keys: keys)
     for track in tracks:
-        if any(t.is_solo for t in tracks) and not track.is_solo:
-            continue
         for strip in track.strips:
             if strip.mute or not strip.action:
                 continue
@@ -94,7 +104,120 @@ def compact(weights, protected):
     return result
 
 
-def export(context, root, path, origin, rate, scale, action_fps=None):
+def _direct_snapshot(scene, root, arm, bones, shapes, ik, visibility, times, linear, pack_bone):
+    """Read raw local channels in the export helper, never evaluated pose matrices.
+
+    Do not approximate a dependency graph: NLA, drivers of exported values,
+    modifiers, changing rotation modes etc. use the original sampler. Validate
+    all exported values at several frames before writing even one record.
+    """
+    def unsupported(why):
+        print('QuickVMD: scene sampler:', why, flush=True)
+        return None
+
+    if not bones or len(times) < 10 or len(times) > 36000:
+        return None
+    if scene.render.frame_map_old != scene.render.frame_map_new or scene.is_nla_tweakmode:
+        return unsupported('scene clock')
+    if any(b.rotation_mode != 'QUATERNION' for b, *_ in bones):
+        return unsupported('non-quaternion pose')
+    paths = defaultdict(set)
+    rows = []
+    for b, name, track, converter in bones:
+        loc, rot = b.path_from_id('location'), b.path_from_id('rotation_quaternion')
+        paths[arm].update((loc, rot, b.path_from_id('rotation_mode')))
+        rows.append((b, loc, rot, name, track, converter))
+    faces = [(b, b.path_from_id('value'), data) for b, _, data in shapes]
+    for b, path, _ in faces:
+        paths[b.id_data].add(path)
+    toggles = [(b, b.path_from_id('mmd_ik_toggle'), name) for b, name in ik]
+    paths[arm].update(path for _, path, _ in toggles)
+    paths[root].add(visibility)
+    curves = {}
+    for owner, wanted in paths.items():
+        ad = owner.animation_data
+        if not ad:
+            continue
+        if (ad.use_tweak_mode or any(active_tracks(ad)) or ad.action_blend_type != 'REPLACE'
+                or ad.action_influence != 1 or ad.action_extrapolation != 'HOLD'):
+            return unsupported('layered animation')
+        if any(c.data_path in wanted or c.data_path.endswith(('.slider_min', '.slider_max'))
+               for c in ad.drivers):
+            return unsupported('driver')
+        if not ad.action:
+            continue
+        for c in ad.action.fcurves:
+            path = c.data_path
+            if path.endswith(('.slider_min', '.slider_max', '.rotation_mode')):
+                return unsupported('animated settings')
+            if path not in wanted or c.mute or (c.group and c.group.mute):
+                continue
+            key = owner, path, c.array_index
+            if key in curves or c.modifiers or not c.is_valid or not c.keyframe_points or c.sampled_points:
+                return unsupported('complex channel')
+            curves[key] = c.evaluate
+
+    def value(owner, path, index, fallback, t):
+        evaluate = curves.get((owner, path, index))
+        return evaluate(t) if evaluate else fallback
+
+    def face_value(b, path, t):
+        v = value(b.id_data, path, 0, b.value, t)
+        return min(b.slider_max, max(b.slider_min, v))
+
+    def state(t):
+        show = value(root, visibility, 0, root.mmd_root.show_meshes, t) >= .5
+        flags = [(name, value(arm, path, 0, b.mmd_ik_toggle, t) >= .5) for b, path, name in toggles]
+        return show, flags
+
+    for t in sorted({times[0],times[len(times)//3],times[-1]}):
+        scene.frame_set(math.floor(t), subframe=t-math.floor(t))
+        for b, loc, rot, *_ in rows:
+            for path, vector in ((loc,b.location),(rot,b.rotation_quaternion)):
+                if any(v != value(arm, path, i, v, t) for i,v in enumerate(vector)):
+                    return unsupported('bone check')
+        if any(b.value != face_value(b, path, t) for b, path, _ in faces):
+            return unsupported('morph check')
+        if state(t) != (root.mmd_root.show_meshes, [(name,bool(b.mmd_ik_toggle)) for b,name in ik]):
+            return unsupported('display check')
+
+    # Keep only one bone's seven float channels in memory. Blender evaluates
+    # its own exact F-Curve interpolation (including Bezier handles).
+    def samples(path, vector):
+        for i, default in enumerate(vector):
+            evaluate = curves.get((arm, path, i))
+            yield map(evaluate, times) if evaluate else (default,)*len(times)
+
+    for b, loc, rot, name, track, converter in rows:
+        stream = zip(*samples(loc,b.location), *samples(rot,b.rotation_quaternion))
+        for sample, (x,y,z,w,i,j,k) in enumerate(stream):
+            pos = converter.convert_location((x,y,z))
+            q = converter.convert_rotation((i,j,k,w))
+            track.extend(pack_bone(name, sample, *pos, q.x, q.y, q.z, q.w, linear))
+    for b, path, data in faces:
+        data.extend(face_value(b, path, t) for t in times)
+    print('QuickVMD: direct snapshot',len(bones),len(times),flush=True)
+    return [state(t) for t in times]
+
+
+def static_ik_off(arm, paths=None):
+    """Only unanimated IK targets. Scrubbing a keyed switch is not an edit."""
+    if not arm or not arm.pose:
+        return ()
+    targets = {constraint.subtarget for owner in arm.pose.bones
+               for constraint in owner.constraints
+               if constraint.type == 'IK' and constraint.target == arm and constraint.subtarget}
+    off = [p for name in targets if (p := arm.pose.bones.get(name)) is not None
+           and not getattr(p, 'is_mmd_shadow_bone', False)
+           and not getattr(p, 'mmd_ik_toggle', True)]
+    if not off:
+        return ()
+    if paths is None:
+        paths = channels(arm, end_only=True)
+    return tuple(sorted(p.name for p in off if p.path_from_id('mmd_ik_toggle') not in paths))
+
+
+def export(context, root, path, origin, rate, scale, action_fps=None, *, include_morphs=True, direct=False):
     rig = Model(root)
     arm = rig.armature()
     scene = context.scene
@@ -102,22 +225,33 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
     # scene, or the reverse. Undo that spacing before sending edits to MMD.
     scene_fps = action_fps or scene.render.fps/scene.render.fps_base
     arm_paths = channels(arm, end_only=True)
-    root_paths = channels(root, end_only=True)
+    visibility = 'mmd_root.show_meshes'
+    root_paths = channels(root, only=visibility)
     bone_tracks = _PackedBoneAnimation()
     bones, ik, shapes = [], [], []
-    ends = [t for paths in (arm_paths, root_paths) for times in paths.values() for t in times]
+    static_off = static_ik_off(arm, arm_paths)
+    # A deleted bone, keyed scale or custom ID property cannot be encoded in
+    # a VMD. Only let channels that we actually serialize extend this bake.
+    ends = list(root_paths.get(visibility, ()))
     for bone in arm.pose.bones:
         if bone.is_mmd_shadow_bone:
             continue
         name = bone.mmd_bone.name_j or bone.name
-        if any(bone.path_from_id(p) in arm_paths for p in ('location','rotation_euler','rotation_quaternion','rotation_axis_angle')):
+        rotation = {'QUATERNION':'rotation_quaternion', 'AXIS_ANGLE':'rotation_axis_angle'}.get(bone.rotation_mode, 'rotation_euler')
+        paths = [bone.path_from_id(p) for p in ('location', rotation)]
+        if any(p in arm_paths for p in paths):
+            for p in paths:
+                ends.extend(arm_paths.get(p, ()))
             track = bone_tracks.setdefault(name, bytearray())
             bones.append((bone, _toShiftJisBytes(name), track, BoneConverter(bone, 1/scale, invert=True)))
-        if bone.path_from_id('mmd_ik_toggle') in arm_paths:
+        ik_path = bone.path_from_id('mmd_ik_toggle')
+        if ik_path in arm_paths:
+            ends.extend(arm_paths[ik_path])
+        if ik_path in arm_paths or bone.name in static_off:
             ik.append((bone, name))
-    meshes = list(rig.meshes())
-    controller = rig.morph_slider.placeholder(binded=True)
-    excluded = rig.morph_slider.vmd_blocked_keys(meshes, controller)
+    meshes = list(rig.meshes()) if include_morphs else []
+    controller = rig.morph_slider.placeholder(binded=True) if include_morphs else None
+    excluded = rig.morph_slider.vmd_blocked_keys(meshes, controller) if include_morphs else {}
     seen = set()
     for mesh in ([controller] if controller else []) + meshes:
         keys = mesh.data.shape_keys
@@ -140,30 +274,45 @@ def export(context, root, path, origin, rate, scale, action_fps=None):
     doc.boneAnimation, doc.shapeKeyAnimation, doc.propertyAnimation = bone_tracks, ShapeKeyAnimation(), PropertyAnimation()
     pack_bone = bone_tracks.record.pack
     linear = bone_tracks.linear
-    visibility = 'mmd_root.show_meshes'
     # Sampling only changes loses authored, same-value display frames on rebake.
     display_keys = {math.ceil((t-origin)*rate/scene_fps-1e-7)
-                    for t in channels(root, only=visibility).get(visibility, ())}
+                    for t in root_paths.get(visibility, ())}
     previous_state = None
     frame, sub = scene.frame_current, scene.frame_subframe
     try:
+        states = None
+        if (direct and 9 <= last < 36000 and scene_fps/rate in (.5,1.,2.)
+                and origin*2 == int(origin*2)):
+            times = [origin + sample*scene_fps/rate for sample in range(last+1)]
+            try:
+                states = _direct_snapshot(scene, root, arm, bones, shapes, ik, visibility, times, linear, pack_bone)
+            except (AttributeError, TypeError, RuntimeError, ValueError, OverflowError, struct.error) as exc:
+                # Do not append the scene pass to an incomplete fast pass.
+                print('QuickVMD: use scene sampler:', type(exc).__name__, flush=True)
+                for track in bone_tracks.values():
+                    track.clear()
+                for _, _, weights in shapes:
+                    weights.clear()
         for sample in range(last+1):
-            t = origin + sample*scene_fps/rate
-            scene.frame_set(math.floor(t), subframe=t-math.floor(t))
-            for bone, name, track, converter in bones:
-                loc = converter.convert_location(bone.location)
-                if bone.rotation_mode == 'QUATERNION':
-                    q = bone.rotation_quaternion
-                elif bone.rotation_mode == 'AXIS_ANGLE':
-                    angle, *axis = bone.rotation_axis_angle
-                    q = Quaternion(axis, angle)
-                else:
-                    q = bone.rotation_euler.to_quaternion()
-                q = converter.convert_rotation((q.x,q.y,q.z,q.w))
-                track.extend(pack_bone(name, sample, *loc, q.x, q.y, q.z, q.w, linear))
-            for block, _, weights in shapes:
-                weights.append(block.value)
-            state = (root.mmd_root.show_meshes, [(name,bool(b.mmd_ik_toggle)) for b,name in ik])
+            if states is not None:
+                state = states[sample]
+            else:
+                t = origin + sample*scene_fps/rate
+                scene.frame_set(math.floor(t), subframe=t-math.floor(t))
+                for bone, name, track, converter in bones:
+                    loc = converter.convert_location(bone.location)
+                    if bone.rotation_mode == 'QUATERNION':
+                        q = bone.rotation_quaternion
+                    elif bone.rotation_mode == 'AXIS_ANGLE':
+                        angle, *axis = bone.rotation_axis_angle
+                        q = Quaternion(axis, angle)
+                    else:
+                        q = bone.rotation_euler.to_quaternion()
+                    q = converter.convert_rotation((q.x,q.y,q.z,q.w))
+                    track.extend(pack_bone(name, sample, *loc, q.x, q.y, q.z, q.w, linear))
+                for block, _, weights in shapes:
+                    weights.append(block.value)
+                state = (root.mmd_root.show_meshes, [(name,bool(b.mmd_ik_toggle)) for b,name in ik])
             if (state != previous_state or sample in display_keys) and (ik or visibility in root_paths):
                 k = PropertyFrameKey()
                 k.frame_number, k.visible, k.ik_states = sample, *state

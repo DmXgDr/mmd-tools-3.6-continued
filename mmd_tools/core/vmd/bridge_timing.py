@@ -470,32 +470,79 @@ def with_preroll(data, frames, approach=None):
     return b''.join((result, bytes(12), struct.pack('<I', len(switches)), *switches))
 
 
-def trimmed_tracks(baked, cutoff):
+# Same digest as the optional math helper used by Blender. The worker
+# receives bytes only, not Blender objects or user-provided library paths.
+DENSE_DIGEST = "2152672333557ac3648066873dbe3b575b91960767bb8a80ca19bcdde9d9454b"
+
+def _sorted_prefix(baked, block, cutoff, trim):
+    """Return the same ordered boundary keys as the general VMD walker."""
+    import ctypes as ct
+    count = len(block)//111
+    if not 32768 <= count <= 16000000 or type(baked) is not bytes or not 0 < cutoff <= 0xffffffff:
+        return None
+    # The split_character header and bounds have already been checked.
+    # Binary search only sizes the scratch buffer; the kernel checks every
+    # tick against the proposed split, including duplicate/out-of-order keys.
+    lo, hi = 0, count
+    while lo < hi:
+        i = (lo+hi)//2
+        if struct.unpack_from('<I',block,i*111+15)[0] < cutoff:
+            lo = i+1
+        else:
+            hi = i
+    if lo == 0 or lo == count:
+        return None
+    bones = bytearray((count-lo)*111)
+    edges = (ct.c_uint32 * (32768*2))()
+    try:
+        total = trim(baked, len(baked), cutoff, lo, (ct.c_char * len(bones)).from_buffer(bones), len(bones), edges, len(edges))
+    except (ct.ArgumentError, TypeError, OSError, ValueError):
+        return None
+    if not 0 < total <= 32768:
+        return None
+    before, after = {}, {}
+    for i in range(total):
+        left, right = edges[2*i], edges[2*i+1]
+        if not (left < lo <= right <= count):
+            return None
+        name, tick = struct.unpack_from('<15sI',block,left*111)
+        before[name] = tick, left*111
+        if right < count:
+            stop = struct.unpack_from('<I',block,right*111+15)[0]
+            after[name] = stop, right*111, (right-lo)*111
+    return bones, before, after
+
+
+def trimmed_tracks(baked, cutoff, *, trim=None):
     """Return track blocks trimmed in bridge sample units, preserving pose and IK."""
     blocks, props = split_character(memoryview(baked))
     if not cutoff:
         return blocks, props
-    before, after = {}, {}
-    bones = bytearray()
     block = blocks[0]
-    shifted_ticks = array('I')
-    run_start = 0
-    for index, (name, tick) in enumerate(struct.iter_unpack('<15sI92x', block)):
-        if tick < cutoff:
-            offset = index * 111
-            if run_start < offset:
-                bones.extend(block[run_start:offset])
-            run_start = offset + 111
-            if name not in before or tick > before[name][0]:
-                before[name] = tick, offset
-        else:
-            if name not in after or tick < after[name][0]:
-                after[name] = tick, index * 111, len(shifted_ticks) * 111
-            shifted_ticks.append(tick - cutoff)
-    bones.extend(block[run_start:])
-    # Copy entire record runs and update only their four timestamp bytes. A
-    # dense native recording can contain over a million 111-byte records.
-    _write_ticks(bones, 111, shifted_ticks)
+    compact = _sorted_prefix(baked, block, cutoff, trim) if trim else None
+    if compact is not None:
+        bones, before, after = compact
+    else:
+        before, after = {}, {}
+        bones = bytearray()
+        shifted_ticks = array('I')
+        run_start = 0
+        for index, (name, tick) in enumerate(struct.iter_unpack('<15sI92x', block)):
+            if tick < cutoff:
+                offset = index * 111
+                if run_start < offset:
+                    bones.extend(block[run_start:offset])
+                run_start = offset + 111
+                if name not in before or tick > before[name][0]:
+                    before[name] = tick, offset
+            else:
+                if name not in after or tick < after[name][0]:
+                    after[name] = tick, index * 111, len(shifted_ticks) * 111
+                shifted_ticks.append(tick - cutoff)
+        bones.extend(block[run_start:])
+        # Copy entire record runs and update only their four timestamp bytes. A
+        # dense native recording can contain over a million 111-byte records.
+        _write_ticks(bones, 111, shifted_ticks)
     for name, (tick, prev_offset) in before.items():
         if name not in after:
             previous = bytes(block[prev_offset:prev_offset + 111])

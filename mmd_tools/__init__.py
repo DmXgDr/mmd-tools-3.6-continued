@@ -3,7 +3,7 @@
 bl_info = {
     "name": "MMD Tools 3.6 续更版",
     "author": "sugiany / UuuNyaa / rintrint / MMD Tools 贡献者 / 晓光忆时",
-    "version": (3, 1, 4),
+    "version": (3, 1, 5),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > MMD Tools Panel",
     "description": "MMD Tools 3.1 · 分类导入 VMD、MMDBridge 一键烘焙、MMD-Station仿mmd本体物理（实验性）",
@@ -14,7 +14,7 @@ bl_info = {
     "category": "Object",
 }
 
-ENHANCED_RELEASE = "3.1.4"
+ENHANCED_RELEASE = "3.1.5"
 
 # The release version is independent of the existing model-data compatibility
 # marker. Keep the latter stable for previously saved models and integrations.
@@ -42,11 +42,16 @@ def _clear_cached_submodules():
 
 
 _clear_cached_submodules()
-from mmd_tools import auto_load
-auto_load.init()
-
-from mmd_tools import operators
-from mmd_tools import properties
+from . import diagnostics
+try:
+    from mmd_tools import auto_load
+    auto_load.init()
+    from mmd_tools import operators
+    from mmd_tools import properties
+except Exception as exc:
+    location=diagnostics.record('加载插件组件',exc,group='setup')
+    if location:raise RuntimeError('插件加载失败，错误日志：'+str(location)) from exc
+    raise
 
 def menu_func_import(self, _context):
     self.layout.operator(operators.fileio.ImportPmx.bl_idname, text='MikuMikuDance Model (.pmd, .pmx)', icon='OUTLINER_OB_ARMATURE')
@@ -111,6 +116,16 @@ def save_pre_handler(_dummy):
     MigrationFnMorph.compatible_with_old_version_mmd_tools()
 
 def register():
+    try:
+        _register_all()
+    except Exception as exc:
+        location=diagnostics.record('启用插件',exc,group='setup')
+        if location:raise RuntimeError('插件启用失败，错误日志：'+str(location)) from exc
+        raise
+    diagnostics.clear('setup')
+
+
+def _register_all():
     auto_load.register()
     properties.register()
     bpy.app.handlers.load_post.append(load_handler)

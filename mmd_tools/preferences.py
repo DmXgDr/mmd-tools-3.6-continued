@@ -201,6 +201,8 @@ class MMDToolsAddonPreferences(bpy.types.AddonPreferences):
 
     def draw(self, _context):
         layout: bpy.types.UILayout = self.layout # pylint: disable=no-member
+        from . import diagnostics
+        diagnostics.draw(layout,preferences=True)
         layout.prop(self, "enable_mmd_model_production_features")
         layout.prop(self, 'enable_mmd_drag_drop')
         layout.prop(self, "shared_toon_folder")

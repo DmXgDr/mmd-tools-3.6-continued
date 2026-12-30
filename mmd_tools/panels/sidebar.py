@@ -25,6 +25,8 @@ class MMDToolsSceneSetupPanel(bpy.types.Panel):
         ).url = self.__LANGUAGE_MANUAL_URL.get(context.preferences.view.language, 'https://mmd-blender.fandom.com/wiki/MMD_Tools/Manual')
 
         self.draw_io(context)
+        from .. import diagnostics
+        diagnostics.draw(self.layout)
         from mmd_tools.operators import bridge_bake
         bridge_bake.draw(self.layout, context)
         self.draw_timeline(context)

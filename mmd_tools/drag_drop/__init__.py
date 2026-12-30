@@ -11,6 +11,7 @@ import os
 import sys
 import traceback
 import bpy
+from .. import diagnostics as diag
 from bpy.props import CollectionProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
@@ -148,7 +149,7 @@ def tick():
             _bridge = Bridge(accept, receive)
         if _bridge:
             _status = '内置拖放就绪' if _status.startswith('请停用') else _status
-            _bridge.sync()
+            _bridge.sync(len(bpy.context.window_manager.windows))
             refresh_routes()
         while _incoming:
             paths, route = _incoming.popleft()
@@ -175,6 +176,7 @@ def tick():
                         directory=os.path.dirname(paths[0]) + os.sep,
                         files=[{'name': os.path.basename(p)} for p in paths])
     except Exception as exc:
+        diag.record('处理拖放文件',exc,group='drop')
         traceback.print_exc()
         _busy = False
         _status = str(exc)
@@ -265,23 +267,33 @@ def build_import_class(original, name):
         global _busy, _status
         try:
             op = native_operator(name)
+            previous=diag.serial()
             result = op('EXEC_DEFAULT', False, **property_arguments(self, op))
             if 'FINISHED' in result:
                 from .. import preset_ui
                 preset_ui.finish(self, True)
+                diag.clear('drop')
             _status = ('已导入：' if 'FINISHED' in result else '导入已取消：') + os.path.basename(self.filepath)
             return result
         except Exception as exc:
             traceback.print_exc()
+            if 'previous' not in locals() or previous==diag.serial():
+                diag.record('拖放导入',exc,group='drop')
             _status = '原导入器错误：' + str(exc)
             self.report({'ERROR'}, _status)
             return {'CANCELLED'}
         finally:
+            if is_vmd:
+                from ..operators import bridge_bake
+                bridge_bake.dismiss_import_preview()
             _busy = False
 
     def cancel(self, context):
         global _busy, _status
         _busy = False
+        if is_vmd:
+            from ..operators import bridge_bake
+            bridge_bake.dismiss_import_preview()
         self.restore_preferences_on_cancel()
         _status = '已取消当前导入'
 

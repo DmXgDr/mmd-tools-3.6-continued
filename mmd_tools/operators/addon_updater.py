@@ -3,6 +3,7 @@ import os
 import threading
 import bpy
 from .. import update_service as service
+from .. import diagnostics as diag
 
 
 class AddonUpdaterManager:
@@ -36,6 +37,7 @@ class AddonUpdaterManager:
         if self.busy or self.done: return
         self.busy = True
         self.failure = ''
+        self._installing = install
         self.message = '正在下载并校验更新…' if install else '正在检查 GitHub Releases…'
         self._result = None
         generation, current, target = self._generation, self.current, self.target
@@ -53,7 +55,7 @@ class AddonUpdaterManager:
                     deliver((True, release, backup))
                 else: deliver((True, release, None))
             except Exception as exc:
-                deliver((False, None, str(exc) if isinstance(exc, service.UpdateError) else '更新检查失败，请稍后重试'))
+                deliver((False, None, exc))
         threading.Thread(target=worker, name='MMDReleaseUpdate', daemon=True).start()
         bpy.app.timers.register(self.finish, first_interval=.25)
 
@@ -61,11 +63,15 @@ class AddonUpdaterManager:
         if not self._active: return None
         if self._result is None: return .25
         ok, release, detail = self._result
+        self._result = None
         self.busy = False
         if not ok:
-            self.failure = detail
+            self.failure = str(detail) if isinstance(detail,service.UpdateError) else '更新检查失败，请稍后重试'
             self.message = ''
+            if self.failure!='没有更新的正式版本':
+                diag.record('安装插件更新' if self._installing else '检查插件更新',detail,group='update')
         else:
+            diag.clear('update')
             self.release = release
             self.checked = True
             self.done = detail is not None

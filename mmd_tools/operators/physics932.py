@@ -6,6 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import bpy
+from .. import diagnostics as diag
 import numpy as np
 from bpy_extras.io_utils import ImportHelper
 
@@ -165,7 +166,9 @@ class SupplementPhysics(bpy.types.Operator, ImportHelper):
         try:
             check_target(root)
             counts = PMXImporter().supplement_physics(root, self.filepath)
+            diag.clear('physics')
         except Exception as exc:
+            diag.record('补载 PMX 物理',exc,group='physics')
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         finally:
@@ -454,6 +457,7 @@ class BakeMMD932(bpy.types.Operator):
             context.window_manager.modal_handler_add(self)
             return {"RUNNING_MODAL"}
         except Exception as exc:
+            diag.record('启动 MMD-Station 物理',exc,job={'folder':getattr(_job,'folder',None)},group='physics')
             stop_job()
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -461,7 +465,10 @@ class BakeMMD932(bpy.types.Operator):
     def complete(self):
         try:
             self.report({"INFO"}, _job.finish())
+            diag.clear('physics')
         except Exception as exc:
+            diag.record('计算或回导 MMD-Station 物理',exc,
+                        job={'folder':_job.folder,'process':_job.process},group='physics')
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         finally:

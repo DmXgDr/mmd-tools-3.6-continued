@@ -3,6 +3,7 @@ import json
 import sqlite3
 import uuid
 import bpy
+from . import diagnostics as diag
 from . import preset_store as lib
 
 # No references to Blender operators are retained after a popup is dismissed.
@@ -274,10 +275,12 @@ class MMD_OT_NamedPresetAdd(bpy.types.Operator):
         if not self.payload:
             self.report({'ERROR'},'找不到发起操作的预设窗口');return {'CANCELLED'}
         return context.window_manager.invoke_props_dialog(self)
+    @diag.operation('管理预设','preset')
     def execute(self,context):
         try:
             ident=lib.add(self.group,self.name,json.loads(self.payload))
         except _errors as exc:
+            diag.record('保存预设',exc,group='preset')
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
         _choices[self.token]=1+ident
         lib.report_cleanup(self)
@@ -298,10 +301,12 @@ class MMD_OT_NamedPresetRemove(bpy.types.Operator):
         self.layout.label(text='删除「%s」？'%(row[0] if row else '已删除'))
     def invoke(self,context,event):
         return context.window_manager.invoke_props_dialog(self)
+    @diag.operation('管理预设','preset')
     def execute(self,context):
         try:
             lib.remove(self.group,self.ident)
         except _errors as exc:
+            diag.record('删除预设',exc,group='preset')
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
         for k,(sel,_) in list(_sessions.items()):
             if sel==self.ident+1:_sessions.pop(k,None)
@@ -317,10 +322,12 @@ class MMD_OT_RecoverLegacyPresets(bpy.types.Operator):
     bl_description='仅在你确认时扫描旧拖放、表情、镜头目录及默认备份；跳过已有名称，不覆盖当前设置'
     def invoke(self,context,event):
         return context.window_manager.invoke_confirm(self,event)
+    @diag.operation('管理预设','preset')
     def execute(self,context):
         try:
             count=lib.recover()
         except _errors as exc:
+            diag.record('恢复预设',exc,group='preset')
             self.report({'ERROR'},str(exc));return {'CANCELLED'}
         self.report({'INFO'},'找回 %d 个预设，已有的同名预设未改动'%count)
         lib.report_cleanup(self)

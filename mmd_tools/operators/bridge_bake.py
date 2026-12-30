@@ -1,5 +1,6 @@
 """Background QuickVMD jobs. All Blender data access stays on the main thread."""
 from array import array
+from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import blake2b
 import json
@@ -7,30 +8,73 @@ import os
 from pathlib import Path
 from typing import NamedTuple
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
 import bpy
 from bpy.app.handlers import persistent
-from .. import auto_scene_setup
+from .. import auto_scene_setup, diagnostics as diag
+from .._vendor.quickvmd.standby import Standby
 from ..core.model import Model
 from ..core.vmd.bridge_timing import bake_motion_file, motion_hash, output_sample_rate
 from . import vmd_profiles
 from . import timeline_physics, bridge_model
 
+_standby = Standby()
 _job = None
 _pending_model = None
 _message = ''
 _message_root = None
 _last_file_bake = None
 _previews = {}
+# Session-local; not saved to a .blend or user preferences.
+_prefer_compat = False
 _options = ('scale', 'margin', 'bone_mapper', 'rename_bones', 'use_underscore', 'dictionary',
             'use_pose_mode', 'use_mirror', 'update_scene_settings', 'use_NLA', 'convert_to_60fps', 'timeline_rate_explicit',
             'repair_bone_cuts', 'repair_morph_cuts', 'import_motion_audio', 'replace_motion_audio',
             'motion_audio_choice', 'typed_motion')
 
+
+# Request only a PMX while the actual import settings are on screen.
+# Avoid Python work on repeated redraws, never retain RNA objects between frames.
+_dialog_model = None
+_dialog_worker = None
+
+def _load_dialog_model():
+    global _dialog_worker
+    if _dialog_model and not _job and not _pending_model and _standby.slot is None:
+        _dialog_worker=_standby.preview(Path(sys.prefix)/'bin/python.exe',_dialog_model)
+    return None
+
+def dismiss_import_preview():
+    global _dialog_worker,_dialog_model
+    if _dialog_model is None:return
+    _dialog_model=None
+    if bpy.app.timers.is_registered(_load_dialog_model):
+        bpy.app.timers.unregister(_load_dialog_model)
+    if _standby.slot and _standby.slot[0] is _dialog_worker:
+        _standby.close()
+    _dialog_worker=None
+
+def preview_import(target):
+    global _dialog_model
+    path=None
+    if target is not None and not _job and not _pending_model:
+        try:
+            src=target.mmd_root.bridge_model
+            if src and src.lower().endswith('.pmx'):
+                path=Path(bpy.path.abspath(src,library=target.library))
+                if not path.is_absolute():path=None
+        except (AttributeError,ReferenceError,OSError,ValueError):
+            pass
+    if path==_dialog_model:return
+    dismiss_import_preview()
+    if path is not None and _standby.slot is None:
+        _dialog_model=path
+        # Defer past draw(), not an extra 90 ms. If the dialog is cancelled
+        # or bridge baking disabled in this turn, dismissal removes the timer.
+        bpy.app.timers.register(_load_dialog_model, first_interval=0.0)
 
 def supported():
     return sys.platform == 'win32' and sys.maxsize > 2**32
@@ -104,12 +148,68 @@ def remember_source(root, path, operator, target_60, digest=''):
     root['_bridge_source_digest'] = digest
     if not operator.bridge_result_file:
         root.mmd_root.bridge_input_rate = operator.bridge_source_rate
-        for key in ('_bridge_cached_input', '_bridge_cached_tail_credit', '_bridge_baked_end', '_bridge_until',
+        for key in ('_bridge_cached_input', '_bridge_cached_morphs', '_bridge_cached_tail_credit', '_bridge_baked_end', '_bridge_until',
                     '_bridge_generated_source', '_bridge_pending_load'):
             if key in root:
                 del root[key]
     root['_bridge_origin'] = (operator.bridge_frame_origin if operator.bridge_result_file and operator.bridge_frame_origin>=0 else
                               (operator.margin + 1) * (2 if target_60 else 1))
+
+
+@contextmanager
+def _curve_updates(digest, large):
+    """Consume the very same animation bytes, in order, without retaining a scene.
+
+    In a large interactive import the main thread can fetch the next batch
+    through RNA while hashlib consumes the previous one. The worker only sees
+    a digest and an independent byte buffer, never bpy, RNA or live actions.
+    At most two 8 MiB blocks; join on success and on every exception.
+    """
+    if not large:
+        yield digest.update
+        return
+    capacity = 8 * 1024 * 1024
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        current = memoryview(bytearray(capacity))
+        spare = memoryview(bytearray(capacity))
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='MMD curve check')
+    except (ImportError, RuntimeError, OSError, MemoryError):
+        yield digest.update
+        return
+    with executor:
+        try:
+            # Test thread creation before any input is queued. A constrained
+            # installation must still be able to check edits synchronously.
+            executor.submit(int).result()
+        except (RuntimeError, OSError, MemoryError):
+            yield digest.update
+            return
+        pending = None
+        used = 0
+
+        def write(data):
+            nonlocal current, spare, pending, used
+            raw = memoryview(data).cast('B')
+            size = len(raw)
+            if used + size > capacity:
+                if pending is not None:
+                    pending.result()
+                pending = executor.submit(digest.update, current[:used])
+                current, spare = spare, current
+                used = 0
+                if size > capacity:
+                    pending.result()
+                    digest.update(raw)
+                    return
+            current[used:used + size] = raw
+            used += size
+
+        yield write
+        if pending is not None:
+            pending.result()
+        digest.update(current[:used])
+
 
 
 def signature(root, watched=None):
@@ -125,8 +225,20 @@ def _animation_digest(root, watched, bindings_only=False):
     interpolations = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items
     simple_modes = {interpolations[name].value for name in ('CONSTANT', 'LINEAR', 'BEZIER')}
 
+    # Blender 3.6 supplies the interpolation enum as signed bytes through
+    # RNA. Widen in bulk to keep older four-byte baseline hashes identical.
+    narrow = (bpy.app.version[:2]==(3,6) and array('i').itemsize==4 and
+              all(0 <= item.value < 128 for item in interpolations))
+    if narrow:
+        import numpy as np
+    simple_bytes = bytes(simple_modes) if narrow else b''
+
     def add_easing(points, modes):
-        if simple_modes.issuperset(modes):
+        # Keep the same fallback for non-simple and unsupported modes.
+        if modes.typecode == 'b' and simple_bytes:
+            if not modes.tobytes().translate(None, simple_bytes):
+                return
+        elif simple_modes.issuperset(modes):
             return
         values = array('i', [0]) * len(points)
         points.foreach_get('easing', values)
@@ -136,8 +248,16 @@ def _animation_digest(root, watched, bindings_only=False):
             points.foreach_get(prop, values)
             easing_digest.update(values)
 
+    emit = digest.update
+
     def add(value):
-        digest.update(repr(value).encode('utf-8') + b'\0')
+        emit(repr(value).encode('utf-8') + b'\0')
+    # Include manual switches in both the preview binding and the in-flight guard.
+    # Leave legacy fingerprints byte-identical when every unkeyed switch is on.
+    from ..core.vmd.bridge_snapshot import static_ik_off
+    static_off = static_ik_off(arm)
+    if static_off:
+        add(('static-ik-off-v1', static_off))
     objects = [root, arm, *rig.meshes(), *[o for o in root.children if o.mmd_type == 'PLACEHOLDER']]
     owners = {o for o in objects if o}
     owners.update(keys for o in objects if o and (keys := getattr(o.data, 'shape_keys', None)))
@@ -173,28 +293,34 @@ def _animation_digest(root, watched, bindings_only=False):
     if bindings_only:
         # Two different Actions can have the same name across library/undo boundaries.
         return (digest.digest(), easing_digest.digest(), frozenset(a.as_pointer() for a in actions))
-    for action in sorted(actions, key=lambda a:a.name_full):
-        for curve in action.fcurves:
-            add((curve.data_path, curve.array_index, curve.mute, curve.extrapolation,
-                 bool(curve.group and curve.group.mute)))
-            if curve.sampled_points:
-                samples = array('f',[0])*(2*len(curve.sampled_points))
-                curve.sampled_points.foreach_get('co',samples)
-                digest.update(samples)
-            for mod in curve.modifiers:
-                for prop in mod.bl_rna.properties:
-                    if prop.type in {'FLOAT','INT','BOOLEAN','ENUM','STRING'}:
-                        value = getattr(mod, prop.identifier)
-                        add(tuple(value) if getattr(prop, 'is_array', False) else value)
-            points = curve.keyframe_points
-            for prop in ('co', 'handle_left', 'handle_right'):
+    large = (narrow and not bpy.app.background and
+             any(len(action.fcurves) >= 128 and
+                 sum(len(fc.keyframe_points) for fc in action.fcurves) >= 600000
+                 for action in actions))
+    with _curve_updates(digest, large) as emit:
+        for action in sorted(actions, key=lambda a:a.name_full):
+            for curve in action.fcurves:
+                add((curve.data_path, curve.array_index, curve.mute, curve.extrapolation,
+                     bool(curve.group and curve.group.mute)))
+                if curve.sampled_points:
+                    samples = array('f',[0])*(2*len(curve.sampled_points))
+                    curve.sampled_points.foreach_get('co',samples)
+                    emit(samples)
+                for mod in curve.modifiers:
+                    for prop in mod.bl_rna.properties:
+                        if prop.type in {'FLOAT','INT','BOOLEAN','ENUM','STRING'}:
+                            value = getattr(mod, prop.identifier)
+                            add(tuple(value) if getattr(prop, 'is_array', False) else value)
+                points = curve.keyframe_points
                 values = array('f', [0]) * (2*len(points))
-                points.foreach_get(prop, values)
-                digest.update(values)
-            modes = array('i', [0])*len(points)
-            points.foreach_get('interpolation', modes)
-            digest.update(modes)
-            add_easing(points, modes)
+                for prop in ('co', 'handle_left', 'handle_right'):
+                    points.foreach_get(prop, values)
+                    emit(values)
+                compact = narrow and len(points)>=128
+                modes = array('b' if compact else 'i', [0])*len(points)
+                points.foreach_get('interpolation', modes)
+                emit(np.frombuffer(modes,dtype=np.int8).astype(np.int32) if compact else modes)
+                add_easing(points, modes)
     # Keep the first half byte-for-byte compatible with baselines in older .blend files.
     return digest.hexdigest() + ':' + easing_digest.hexdigest()
 
@@ -238,15 +364,33 @@ def source_path(value, extensions, label):
 
 def _has_animation(rig):
     def keyed(action):
-        return action and any(curve.data_path.startswith('pose.bones[') and
-                              curve.data_path.endswith(('.location', '.rotation_quaternion', '.rotation_euler', '.rotation_axis_angle', '.scale'))
-                              and not curve.mute and not (curve.group and curve.group.mute)
-                              and (curve.keyframe_points or curve.sampled_points) for curve in action.fcurves)
+        if not action:
+            return False
+        for curve in action.fcurves:
+            path = curve.data_path
+            if (not path.startswith('pose.bones[') or curve.mute or (curve.group and curve.group.mute)
+                    or not (curve.keyframe_points or curve.sampled_points)):
+                continue
+            prefix, _, channel = path.rpartition('.')
+            if channel not in {'location','rotation_quaternion','rotation_euler','rotation_axis_angle'}:
+                continue
+            try:
+                bone = arm.path_resolve(prefix)
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(bone, bpy.types.PoseBone) or bone.is_mmd_shadow_bone:
+                continue
+            rotation = {'QUATERNION':'rotation_quaternion', 'AXIS_ANGLE':'rotation_axis_angle'}.get(bone.rotation_mode, 'rotation_euler')
+            if channel in {'location', rotation}:
+                return True
+        return False
 
     arm = rig.armature()
     ad = arm.animation_data if arm else None
-    return bool(ad and (keyed(ad.action) or (ad.use_nla and any(
-        keyed(strip.action) for track in ad.nla_tracks if not track.mute for strip in track.strips if not strip.mute))))
+    from ..core.vmd.bridge_snapshot import active_tracks
+    tracks, solo = active_tracks(ad)
+    return bool(ad and ((not solo and keyed(ad.action)) or any(
+        keyed(strip.action) for track in tracks for strip in track.strips if not strip.mute)))
 
 
 def _same_source(path, recorded):
@@ -304,7 +448,7 @@ def _verified(path, expected, payload, preview):
     return True
 
 
-def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, preview=False):
+def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, preview=False, include_morphs=True):
     stored = root.get('_bridge_source_path', '')
     same = _same_source(str(motion), stored) if motion else bool(root.get('_bridge_generated_source'))
     # An explicitly chosen replacement takes precedence over the current action and its cache.
@@ -315,7 +459,10 @@ def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, pre
     cache = root.get('_bridge_cached_input', '') if same else ''
     baseline = root.get('_bridge_baseline')
     unchanged = _baseline_matches(baseline, before)
-    if (unchanged and cache and bake_motion_file(cache)
+    # Edited armature-only snapshots deliberately omit morphs. Never apply
+    # them to a complete character, or the converse, even on a cache hit.
+    same_scope = bool(root.get('_bridge_cached_morphs', True)) == include_morphs
+    if (unchanged and cache and same_scope and bake_motion_file(cache)
             and _verified(Path(cache), Path(cache).stem, payload, preview)):
         return _BakeInput('cache', '使用上次导出的角色动作', '角色动画与上次烘焙时一致', Path(cache))
     has_keys = _has_animation(Model(root))
@@ -327,7 +474,9 @@ def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, pre
     unsafe_source = not needs_export and not _verified(
         motion, root.get('_bridge_source_digest'), payload, preview)
     if has_keys and (needs_export or unsafe_source):
-        if cache and unchanged:
+        if cache and unchanged and not same_scope:
+            detail = '导入对象已切换，将重新导出当前动作'
+        elif cache and unchanged:
             detail = '上次文件不可用，将重新导出'
         elif motion and not motion.is_file():
             detail = '原文件已丢失，将从角色导出'
@@ -360,10 +509,13 @@ class _SourcePreview:
         self.requested = False
 
 
-def _preview_settings(root):
+def _preview_settings(root, context=None):
     return (root.mmd_root.bridge_motion, root.get('_bridge_cached_input', ''),
             root.get('_bridge_source_path'), root.get('_bridge_baseline'),
-            root.get('_bridge_generated_source'), root.get('_bridge_composite'), root.get('_bridge_source_digest'))
+            root.get('_bridge_generated_source'), root.get('_bridge_composite'), root.get('_bridge_source_digest'),
+            root.get('_bridge_cached_morphs', True),
+            root in vmd_profiles.selection_for(context, 'MOTION')
+            if context is not None and root.get('_bridge_cached_input') else True)
 
 
 def _file_stamp(path):
@@ -407,7 +559,7 @@ def _refresh_previews():
             if not motion or _same_source(value, root.get('_bridge_source_path')):
                 bindings = _animation_digest(root, entry.watched, bindings_only=True)
                 if entry.check_curves or bindings != entry.bindings:
-                    entry.source = _sidebar_input(root, motion, preview=True)
+                    entry.source = _sidebar_input(root, motion, preview=True, include_morphs=entry.settings[-1])
                 entry.bindings = bindings
             elif entry.check_curves:
                 entry.source = _file_input(motion, replacement=True)
@@ -425,9 +577,9 @@ def _refresh_previews():
     return wait
 
 
-def _preview_input(root):
+def _preview_input(root, context=None):
     ptr = root.as_pointer()
-    settings = _preview_settings(root)
+    settings = _preview_settings(root, context)
     entry = _previews.get(ptr)
     if entry is None or entry.settings != settings:
         # Only retain a few recently displayed characters across Blender windows.
@@ -566,6 +718,8 @@ def _open_picker():
             return
         raise ValueError('原工程窗口已关闭，本次导入已取消')
     except Exception as e:
+        if not (isinstance(e,ValueError) and '取消' in str(e)):
+            diag.record('打开原模型选择窗口',e)
         _pending_model=None;_message=str(e);redraw()
 
 
@@ -605,6 +759,21 @@ class BridgePickSource(bpy.types.Operator):
 
 
 def start(context, root, path, options, from_sidebar=False, targets=None, explicit_model=None):
+    global _message, _message_root
+    try:
+        return _start_job(context,root,path,options,from_sidebar,targets,explicit_model)
+    except bridge_model.NeedModel:
+        raise  # The file picker is a normal continuation, not a failed bake.
+    except Exception as exc:
+        if not _job:
+            _message, _message_root = '未能启动烘焙，请检查导入设置', root
+        if not getattr(exc,'_mmd_reported',False):
+            diag.record('启动内置桥',exc)
+        redraw()
+        raise
+
+
+def _start_job(context, root, path, options, from_sidebar=False, targets=None, explicit_model=None):
     global _job, _message, _message_root
     if not supported():
         raise ValueError('MMDBridge 需要 64 位 Windows')
@@ -615,10 +784,12 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
     _check_local_physics(root)
     rig = Model(root)
     targets = targets or [root]
-    before = signature(root)
+    if from_sidebar:dismiss_import_preview()
+    guard_after_launch = not from_sidebar and not _last_file_bake
+    before = None if guard_after_launch else signature(root)
     motion = Path(bpy.path.abspath(path)).resolve() if path else None
     payload = {}
-    source = _sidebar_input(root, motion, before, payload=payload) if from_sidebar else _file_input(motion)
+    source = _sidebar_input(root, motion, before, payload=payload, include_morphs=root in targets) if from_sidebar else _file_input(motion)
     source_kind = source.kind
     cached = str(source.path) if source_kind == 'cache' else ''
     edited = source_kind == 'current'
@@ -634,9 +805,11 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
         options['bridge_pose_frame'] = context.scene.frame_current + context.scene.frame_subframe
     worker = Path(__file__).resolve().parents[1] / '_vendor/quickvmd/worker.py'
     python = Path(sys.prefix) / 'bin/python.exe'
-    if not python.is_file() or not worker.with_name('runtime.zip').is_file():
+    if not python.is_file() or not worker.is_file() or not worker.with_name('runtime.zip').is_file():
         raise ValueError('安装包缺少 Blender Python 或内置 MMDBridge 运行包')
     folder = Path(tempfile.mkdtemp(prefix='mmdtools-bridge-'))
+    step='匹配或准备原模型'
+    request={'rate':rate,'source_rate':original_rate,'motion':str(motion or ''),'file_import':not from_sidebar}
     try:
         choice=bridge_model.resolve(root,folder,explicit_model)
         model_export=None
@@ -660,6 +833,7 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
         tail = root.mmd_root.bridge_tail
         retained = ''
         edit_request = None
+        step='准备动作文件'
         if edited:
             source_rate = 60
             input_path = folder/'edited.vmd'
@@ -667,13 +841,17 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
             previous = json.loads(root.get('_bridge_import_options', '{}'))
             input_fps = (60 if previous['convert_to_60fps'] else 30) if 'convert_to_60fps' in previous else action_fps
             origin = root.get('_bridge_origin', 1)
-            owners = [root, rig.armature(), *(m.data.shape_keys for m in rig.meshes() if m.data.shape_keys)]
+            from ..core.vmd.bridge_snapshot import active_tracks
+            owners = [root, rig.armature()]
+            if root in targets:
+                controller = rig.morph_slider.placeholder(binded=True)
+                meshes = list(rig.meshes()) + ([controller] if controller else [])
+                owners.extend(m.data.shape_keys for m in meshes if m.data.shape_keys)
             for owner in owners:
-                ad = owner.animation_data
-                if ad and ad.use_nla:
-                    for track in ad.nla_tracks:
-                        if not track.mute:
-                            origin = min(origin,min((s.frame_start for s in track.strips if not s.mute),default=origin))
+                tracks, _ = active_tracks(owner.animation_data)
+                for track in tracks:
+                    origin = min(origin, min((s.frame_start for s in track.strips
+                                               if not s.mute and s.action), default=origin))
             origin = max(0, origin)
             options['bridge_frame_origin'] = origin * action_fps / input_fps
             edit_request = dict(root=root.name,scene=context.scene.name,layer=context.view_layer.name,
@@ -702,7 +880,7 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
                 input_digest = _file_digest(normalized)
             input_path = normalized
             options['bone_mapper']='PMX'
-        request = dict(model=str(model), model_export=model_export, name_map=wire, input_digest=input_digest,
+        request = dict(model=str(model), prefer_compat=_prefer_compat, model_export=model_export, name_map=wire, input_digest=input_digest,
                        model_stem=choice.path.stem if choice.path else bpy.path.clean_name(root.name),
                        model_title=choice.info['title'] if choice.path else (root.mmd_root.name or root.name), motion=str(motion), input=str(input_path), source_rate=source_rate,
                        rate=rate, tail=tail, preroll=root.mmd_root.bridge_preroll,
@@ -719,20 +897,38 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
                 request['cut_from_edit_cache'] = True
             else:
                 request['cut_cache'] = bpy.utils.user_resource('DATAFILES', path='MMDBridge/瞬切来源', create=True)
+        request['allow_preload'] = True
+        step='写入烘焙任务'
         (folder / 'request.json').write_text(json.dumps(request), 'utf-8')
-        with (folder / 'worker.log').open('wb') as log:
-            process = subprocess.Popen([str(python), '-I', '-X', 'utf8', str(worker), str(folder)], cwd=folder,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW)
-    except Exception:
+        step='启动后台 Python'
+        process = _standby.start(python,worker,folder,request)
+        dismiss_import_preview()
+    except Exception as exc:
+        if not isinstance(exc,bridge_model.NeedModel):
+            diag.record(step,exc,job={'folder':folder},options=request)
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    _job = dict(rig_key=_rig_key(root),process=process, folder=folder, root=root, scene=context.scene,
+    diag.clear('bridge')
+    _job = dict(started_at=time.monotonic(),diagnostic_options=diag.options(request),rig_key=_rig_key(root),process=process, folder=folder, root=root, scene=context.scene,
                 view_layer=context.view_layer, before=before, options=options, motion=str(motion),
                 scene_fps=(context.scene.render.fps, context.scene.render.fps_base),
-                recipe=dict(cache=retained, source_digest=source_digest, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
+                recipe=dict(cache=retained, include_morphs=root in targets, source_digest=source_digest, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
                             targets=[obj.name for obj in targets]),
                 targets=targets, source_kind=source_kind, source=source)
+    if guard_after_launch:
+        # Still in the original, non-yielding operator on Blender's main
+        # thread. The child reads a private PMX and a file, never the rig.
+        try:
+            _job['before'] = signature(root)
+        except Exception:
+            _job['cancelled'] = time.monotonic()
+            if not bpy.app.timers.is_registered(tick):
+                bpy.app.timers.register(tick,first_interval=.2)
+            try:
+                (folder/'cancel').touch()
+            except OSError:
+                pass
+            raise
     if choice.path:
         try:
             root.mmd_root.bridge_model=str(choice.path)
@@ -742,7 +938,27 @@ def start(context, root, path, options, from_sidebar=False, targets=None, explic
     _message = {'current':'正在导出当前角色动作', 'cache':'正在使用上次导出的编辑动作', 'file':'正在读取角色 VMD'}[source_kind]
     if not bpy.app.timers.is_registered(tick):
         bpy.app.timers.register(tick, first_interval=.2)
-    redraw()
+    _redraw_progress()
+
+
+def _redraw_progress():
+    """Progress lives exclusively in the 3D View sidebar, not its scene region."""
+    wm = bpy.context.window_manager
+    tagged = False
+    if not wm:
+        return False
+    for window in wm.windows:
+        screen = window.screen
+        if not screen:
+            continue
+        for area in screen.areas:
+            if area.type != 'VIEW_3D' or not area.spaces.active.show_region_ui:
+                continue
+            for region in area.regions:
+                if region.type == 'UI' and region.width > 1 and region.height > 1:
+                    region.tag_redraw()
+                    tagged = True
+    return tagged
 
 
 def redraw():
@@ -787,25 +1003,30 @@ def apply_result(context, root, path, source, options, targets=None):
     selected = list(context.selected_objects)
     active = context.view_layer.objects.active
     try:
-        for obj in selected:
-            obj.select_set(False)
-        for obj in targets:
-            obj.select_set(True)
-        context.view_layer.objects.active = targets[0]
+        if active != targets[0] or set(selected) != set(targets):
+            for obj in selected:
+                obj.select_set(False)
+            for obj in targets:
+                obj.select_set(True)
+            context.view_layer.objects.active = targets[0]
         with context.temp_override(active_object=targets[0], object=targets[0], selected_objects=targets,
                                    selected_editable_objects=targets):
             result = bpy.ops.mmd_tools.import_vmd('EXEC_DEFAULT', True, filepath=source,
                 bridge_bake=False, bridge_result_file=path, **options)
     finally:
-        for obj in targets:
-            obj.select_set(False)
-        for obj in selected:
-            obj.select_set(True)
-        context.view_layer.objects.active = active
+        # Restore even if import changed the selection. Avoid tagging the
+        # entire view layer when the same model stayed selected throughout.
+        if context.view_layer.objects.active != active or set(context.selected_objects) != set(selected):
+            for obj in targets:
+                obj.select_set(False)
+            for obj in selected:
+                obj.select_set(True)
+            context.view_layer.objects.active = active
     if 'FINISHED' not in result:
         raise ValueError('烘焙 VMD 已保存，动作导入未完成')
     recipe = json.loads(root.get('_bridge_last_recipe','{}'))
     root['_bridge_cached_input'] = recipe.get('cache','')
+    root['_bridge_cached_morphs'] = recipe.get('include_morphs', True)
     root['_bridge_source_digest'] = recipe.get('source_digest', '')
     root['_bridge_until'] = recipe.get('tail',0)
     root['_bridge_cached_tail_credit'] = recipe.get('credit',0)
@@ -818,22 +1039,8 @@ def apply_result(context, root, path, source, options, targets=None):
     root.mmd_root.bridge_input_rate = options.get('bridge_source_rate','30')
 
 
-def keep_failure_log(job, message):
-    folder = Path(bpy.utils.user_resource('DATAFILES', path='MMDBridge/日志', create=True))
-    path = folder / (job['folder'].name + '.log')
-    with path.open('w', encoding='utf-8') as log:
-        log.write(message + '\n')
-        for name in ('worker.log', 'native.log'):
-            source = job['folder']/name
-            if source.is_file():
-                with source.open('rb') as stream:
-                    stream.seek(max(0, source.stat().st_size-65536))
-                    log.write('\n' + name + '\n' + stream.read().decode('utf-8', errors='replace'))
-    job['root']['_bridge_failure_log'] = str(path)
-
-
 def tick():
-    global _job, _message, _last_file_bake
+    global _job, _message, _last_file_bake, _prefer_compat
     job = _job
     if not job:
         return None
@@ -847,10 +1054,11 @@ def tick():
             state = json.loads((job['folder'] / 'state.json').read_text('utf-8'))
         except (OSError, ValueError):
             state = {}
+    if not isinstance(state,dict):state={}
     published = bool(state.get('done') and state.get('output'))
     if running and (not published or job.get('cancelled') or job.get('forced_error')):
         now = time.monotonic()
-        phase = state.get('message', '等待后台进程')
+        phase = str(state.get('message') or '等待后台进程')
         if phase != job.get('phase'):
             job.update(phase=phase, phase_start=now)
         elapsed = int(now-job['phase_start'])
@@ -865,16 +1073,23 @@ def tick():
                   ('%s · %d 秒' % (phase, elapsed) if startup else phase))
         if status != _message:
             _message = status
-            redraw()
-        return .3
+            _redraw_progress()
+        # A cut-buffer trim starts after the last capture. Keep this brief
+        # publication window responsive, not a 300 ms cold-start interval.
+        if state.get('finishing') and elapsed < 2:
+            return .03
+        # Only tighten the finishing window. Startup and model loading stay low-frequency.
+        return .06 if isinstance(phase,str) and ('烘焙第' in phase or '使用上次结果' in phase) else .3
     if published and 'published_state' not in job and not (job.get('cancelled') or job.get('forced_error')):
-        # Return to the event loop so the sidebar can paint before the main
-        # thread starts creating Blender F-Curves. Keep the worker's final
-        # state even if its process exits between these two timer callbacks.
+        # Cache the atomic publication before any repaint. Only a visible
+        # sidebar needs another UI turn before creating the F-Curves.
         job['published_state'] = state
+        if not state.get('reused'):
+            _prefer_compat = state.get('prefer_compat') is True
         _message = '正在导入动作到 Blender…'
-        redraw()
-        return .12
+        if _redraw_progress():
+            return .02
+    step='处理桥烘焙结果'
     try:
         if job.get('cancelled'):
             _message = '已取消烘焙'
@@ -896,15 +1111,27 @@ def tick():
                 recipe.update(cache=state['cache'],credit=state.get('credit',0))
             root['_bridge_last_recipe'] = json.dumps(recipe)
             scene = job['scene']
-            fps_changed = (job['options'].get('update_scene_settings') and
-                           job['scene_fps'] != (scene.render.fps, scene.render.fps_base))
-            if fps_changed:
-                _message = '场景帧率已更改，VMD 已保存，可手动载入'
-            elif (bpy.context.scene != scene or bpy.context.view_layer != job['view_layer']
-                    or signature(root) != job['before'] or _rig_key(root)!=job['rig_key']):
-                _message = '工程或动作已更改，VMD 已保存，可手动载入'
+            # update_scene_settings controls writes, not the identity of
+            # the playback clock on which the job was submitted.
+            if job['scene_fps'] != (scene.render.fps, scene.render.fps_base):
+                blocked = '场景帧率已更改'
+            elif bpy.context.scene != scene or bpy.context.view_layer != job['view_layer']:
+                blocked = '场景或视图层已切换'
+            elif _rig_key(root) != job['rig_key']:
+                blocked = '角色骨架已更改'
+            elif signature(root) != job['before']:
+                blocked = '角色动画已更改'
             else:
+                blocked = ''
+            if blocked:
+                _message = blocked + '，VMD 已保存，可手动载入'
+                diag.record('回导烘焙动作', _message, job=job, state=state)
+            else:
+                # Let finished() handle standby only after the current import.
+                step='回导烘焙动作'
+                job['inner_serial']=diag.serial()
                 apply_result(bpy.context, root, path, job['motion'], job['options'], job['targets'])
+                diag.clear('bridge')
                 _message = ('已复用上次烘焙，已载入 ' if state.get('reused') else '烘焙完成，已载入 ') + Path(path).name
                 if recipe['cut_buffers']:
                     _message += '（已缓冲 %d 处瞬切）' % len(recipe['cut_buffers'])
@@ -912,9 +1139,10 @@ def tick():
             reason = job.get('forced_error') or (state.get('message') if state.get('error') else
                                                  '后台进程异常退出：' + state.get('message', '等待启动'))
             _message = '烘焙失败：' + reason
-            keep_failure_log(job, _message)
-    except (ReferenceError, RuntimeError, ValueError, OSError) as error:
-        _message = str(error)
+            diag.record('后台启动超时' if job.get('forced_error') else '后台 MMD 烘焙',_message,job=job,state=state)
+    except Exception as error:
+        diag.record(step,error,job=job,state=state)
+        _message = ('回导失败：' if step=='回导烘焙动作' else '烘焙失败：')+str(error)
     finally:
         if job.get('published_state'):
             job['result_handled'] = True
@@ -922,11 +1150,12 @@ def tick():
         if exit_code is not None:
             _job = None
             try:
-                if exit_code and job.get('result_handled'):
-                    keep_failure_log(job, '后台清理异常退出（%s）' % exit_code)
+                if exit_code and job.get('result_handled') and not job.get('cancelled') and not job.get('report_written'):
+                    diag.record('关闭后台 MMD','后台清理异常退出',job=job,state=state)
             except (OSError, ReferenceError):
                 pass  # Published output can outlive its original Blender object.
             finally:
+                _standby.finished(process,job['folder'],not exit_code and bool(job.get('published_state')))
                 shutil.rmtree(job['folder'], ignore_errors=True)
         redraw()
     return .3 if _job is job else None
@@ -934,6 +1163,8 @@ def tick():
 
 @persistent
 def shutdown(*_):
+    dismiss_import_preview()
+    _standby.close()
     global _job, _message, _message_root, _last_file_bake
     global _pending_model
     _pending_model=None
@@ -1005,6 +1236,8 @@ class BridgeBake(bpy.types.Operator):
             targets = [obj for obj in vmd_profiles.selection_for(context, 'MOTION') if Model.findRoot(obj) == root]
             start_or_choose(context, root, root.mmd_root.bridge_motion, options, from_sidebar=True, targets=targets)
         except Exception as error:
+            if not isinstance(error,bridge_model.NeedModel) and not getattr(error,'_mmd_reported',False):
+                diag.record('一键烘焙角色物理',error)
             context.window_manager.mmd_tools_bridge_show_settings = True
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
@@ -1031,7 +1264,11 @@ class LoadBridgeBake(bpy.types.Operator):
 
     def execute(self, context):
         root = Model.findRoot(context.active_object)
+        global _message, _message_root
         if not root or not root.get('_bridge_last_file'):
+            return {'CANCELLED'}
+        if _job or pending_model():
+            self.report({'WARNING'}, '请先完成或取消当前烘焙')
             return {'CANCELLED'}
         try:
             options = json.loads(root['_bridge_last_options'])
@@ -1040,7 +1277,12 @@ class LoadBridgeBake(bpy.types.Operator):
             recipe = json.loads(root.get('_bridge_last_recipe', '{}'))
             targets = [context.view_layer.objects.get(name) for name in recipe.get('targets', [root.name])]
             apply_result(context, root, root['_bridge_last_file'], root['_bridge_last_source'], options, targets)
+            _message, _message_root = '已载入上次烘焙结果', root
+            diag.clear('bridge')
+            redraw()
         except Exception as error:
+            _message, _message_root = '未能载入上次烘焙结果', root
+            diag.record('手动回导烘焙动作',error)
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -1052,24 +1294,13 @@ class OpenBridgeOutput(bpy.types.Operator):
     bl_description = '在文件管理器中打开上次烘焙生成的 VMD 所在的文件夹'
     bl_options = {'INTERNAL'}
 
-    show_log: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
-
-    @classmethod
-    def description(cls, context, properties):
-        if properties.show_log:
-            return '打开最近一次烘焙失败的日志，查看后台 MMD 停在哪一步'
-        return cls.bl_description
-
     def execute(self, context):
         root = Model.findRoot(context.active_object)
         if root is None:
             return {'CANCELLED'}
-        if self.show_log:
-            path = root.get('_bridge_failure_log', '')
-        else:
-            path = os.path.dirname(root.get('_bridge_last_file', ''))
+        path = os.path.dirname(root.get('_bridge_last_file', ''))
         if not path or not os.path.exists(path):
-            self.report({'WARNING'}, '找不到上次烘焙的日志' if self.show_log else '找不到上次烘焙的输出文件夹')
+            self.report({'WARNING'}, '找不到上次烘焙的输出文件夹')
             return {'CANCELLED'}
         return bpy.ops.wm.path_open(filepath=path)
 
@@ -1088,7 +1319,9 @@ def draw(layout, context):
             box.label(text=_message, icon='INFO')
             box.label(text='正在关闭后台 MMD', icon='TIME')
             return
-        box.label(text='正在烘焙 ' + _job['root'].name, icon='MOD_PHYSICS')
+        try:title='正在烘焙 ' + _job['root'].name
+        except ReferenceError:title='正在完成烘焙'
+        box.label(text=title, icon='MOD_PHYSICS')
         options = _job['options']
         box.label(text=import_rate_summary(options['convert_to_60fps'], bake_setting=options['bridge_result_rate']))
         box.label(text=_job['source'].title, icon='ACTION')
@@ -1102,7 +1335,7 @@ def draw(layout, context):
     wm = context.window_manager
     expanded = wm.mmd_tools_bridge_show_settings
     box.label(text='角色物理烘焙', icon='PHYSICS')
-    source = _preview_input(root)
+    source = _preview_input(root, context)
     icon = {'checking': 'TIME', 'unavailable': 'INFO'}.get(source.kind, 'ACTION')
     box.label(text=source.title, icon=icon)
     if source.detail:
@@ -1119,10 +1352,6 @@ def draw(layout, context):
         box.label(text=_message, icon='INFO')
     if pending:
         box.operator('mmd_tools.load_bridge_bake', text='载入待应用的烘焙结果', icon='IMPORT')
-    log = root.get('_bridge_failure_log')
-    failed = root == _message_root and _message.startswith('烘焙失败')
-    if log and failed:
-        box.operator('mmd_tools.open_bridge_output', text='查看失败日志', icon='TEXT').show_log = True
     box.prop(wm, 'mmd_tools_bridge_show_settings', text='烘焙设置',
              icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
     if expanded:
@@ -1139,5 +1368,3 @@ def draw(layout, context):
             if not pending:
                 box.operator('mmd_tools.load_bridge_bake', icon='IMPORT')
             box.operator('mmd_tools.open_bridge_output', text='打开输出目录', icon='FILE_FOLDER')
-        if log and not failed:
-            box.operator('mmd_tools.open_bridge_output', text='查看上次失败日志', icon='TEXT').show_log = True

@@ -193,26 +193,113 @@ def insert(native, cuts):
     return bytes(result)
 
 
-def remove(blocks, props, cuts, output_rate, half_steps=None):
-    """Remove the simulator-only windows AFTER warmup trim, before publication."""
-    if not cuts:
-        return blocks, props
-    factor = output_rate // 30
-    starts, stops, shifts = [], [], [0]
-    for tick, frames, early in cuts:
-        begin = tick*factor + shifts[-1] - int(early and factor == 2)
-        starts.append(begin)
-        stops.append(begin + frames*factor)
-        shifts.append(shifts[-1]+frames*factor)
+# Optional Windows x64 kernel, used by the isolated file worker only.
+_CUT_SHA = "b6d91f570e84b7a9b45023bb9366b7c028e706794065a691419242c3fd119f06"
+_MAX_TRACKS = 32768
 
-    def original(tick):
-        index = bisect_right(starts, tick)
-        if index and tick < stops[index-1]:
+
+def _cut_kernel():
+    """An absent, stale or incompatible helper must not prevent a bake."""
+    import ctypes as ct
+    import hashlib
+    import os
+    from pathlib import Path
+    if os.name != 'nt' or ct.sizeof(ct.c_void_p) != 8:
+        return None
+    try:
+        dll = Path(__file__).resolve().parents[2] / '_vendor' / ('cut36_' + _CUT_SHA[:12] + '.dll')
+        if hashlib.sha256(dll.read_bytes()).hexdigest() != _CUT_SHA:
             return None
-        return tick - shifts[index]
+        fn = ct.CDLL(str(dll), winmode=0x800).cut_compact_v1
+        u32, size = ct.c_uint32, ct.c_size_t
+        fn.argtypes = [ct.c_void_p, size, ct.POINTER(u32), size, u32,
+                       ct.c_void_p, size, ct.POINTER(u32), size]
+        fn.restype = ct.c_int
+        return fn
+    except (OSError, AttributeError, ValueError):
+        return None
 
+
+def _half_key(a, b, early, post):
+    if early is None:
+        return timing._interpolate_bone(a, b, .5, post-1)
+    return timing._key_at(b if early else a, 15, post-1)
+
+
+def _compact_bones(block, cuts, starts, stops, factor, half_steps, walk):
+    """Compact regular tracks and send only exceptional tracks to walk().
+
+    Keep all boundary interpolation in Python. The C++ pass deals solely
+    with grouping, copying records and subtracting integer frame counts.
+    """
+    import ctypes as ct
+    count, tail = divmod(len(block), 111)
+    if (tail or not 32768 <= count <= 8000000 or not 1 <= len(cuts) <= 64
+            or factor not in (1, 2) or not isinstance(block, memoryview)
+            or block.itemsize != 1 or not block.c_contiguous):
+        return None
+    fn = _cut_kernel()
+    if fn is None:
+        return None
+    pitch = 2 + len(cuts)
+    values = [n for i, cut in enumerate(cuts)
+              for n in (starts[i], stops[i], cut.tick*factor)]
+    if any(not 0 <= n <= 0xffffffff for n in values):
+        return None
+    try:
+        plan = (ct.c_uint32 * len(values))(*values)
+        spans = (ct.c_uint32 * (pitch * _MAX_TRACKS))()
+        # Warmup trimming supplies a writable bytearray; never change it.
+        # With no warmup the original immutable file supplies a read-only view.
+        buf = ct.c_char * len(block)
+        source = buf.from_buffer_copy(block) if block.readonly else buf.from_buffer(block)
+        output = bytearray(len(block))
+        total = fn(source, len(block), plan, len(plan), factor,
+                   buf.from_buffer(output), len(output), spans, len(spans))
+        del source
+    except (ct.ArgumentError, TypeError, ValueError, BufferError, OSError, OverflowError, MemoryError):
+        return None
+    if not 0 < total <= _MAX_TRACKS:
+        return None
+
+    data = memoryview(output)
+    parts = []
+    saved = end = 0
+    for base in range(0, total * pitch, pitch):
+        length, exceptional = spans[base], spans[base+1]
+        start, end = end, end + 111 * length
+        if not length or end > len(data) or exceptional > 1:
+            return None
+        if exceptional:
+            # Unsorted, duplicate or missing edge keys: original, unmodified
+            # records for this entire channel, still in source order.
+            parts.extend((data[saved:start], walk(data[start:end])))
+            saved = end
+        elif factor == 2 and half_steps:
+            name = bytes(data[start:start+15]).partition(b'\0')[0]
+            if name not in half_steps:
+                continue
+            for i, cut in enumerate(cuts):
+                pos = spans[base+2+i]
+                if pos == 0xffffffff:
+                    continue  # no sample fell inside this window
+                if not 2 <= pos < length:
+                    return None
+                offset = start + pos*111
+                post = cut.tick*2
+                if any(_U32.unpack_from(data, offset - j*111 + 15)[0] != post-j for j in (0, 1, 2)):
+                    return None
+                a, b = bytes(data[offset-222:offset-111]), bytes(data[offset:offset+111])
+                data[offset-111:offset] = _half_key(a, b, half_steps[name].get(cut.tick), post)
+    if not parts:
+        return data[:end]
+    parts.append(data[saved:end])
+    return memoryview(b''.join(parts))
+
+
+def _walk_bones(block, cuts, starts, stops, shifts, original, factor, half_steps):
+    """Reference path for sparse boundaries and unsupported platforms."""
     bones = bytearray()
-    block = blocks[0]
     for name, items in _tracks(block, 111):
         # The bridge usually writes dense samples. A held pose can end with
         # its last key inside the gap, so pin missing edges before discarding it.
@@ -262,10 +349,7 @@ def remove(blocks, props, cuts, output_rate, half_steps=None):
                     continue
                 a, b = key_at(post-2), key_at(post)
                 early = half_steps[name].get(cuts[i].tick)
-                if early is None:
-                    anchors[post-1] = timing._interpolate_bone(a, b, .5, post-1)
-                else:
-                    anchors[post-1] = timing._key_at(b if early else a, 15, post-1)
+                anchors[post-1] = _half_key(a, b, early, post)
         for tick in sorted(remaining.keys() | anchors.keys()):
             if tick in anchors:
                 bones.extend(anchors[tick])
@@ -274,6 +358,33 @@ def remove(blocks, props, cuts, output_rate, half_steps=None):
                 bones.extend(block[offset:offset+15])
                 bones.extend(_U32.pack(tick))
                 bones.extend(block[offset+19:offset+111])
+    return bones
+
+
+def remove(blocks, props, cuts, output_rate, half_steps=None):
+    """Remove the simulator-only windows AFTER warmup trim, before publication."""
+    if not cuts:
+        return blocks, props
+    factor = output_rate // 30
+    starts, stops, shifts = [], [], [0]
+    for tick, frames, early in cuts:
+        begin = tick*factor + shifts[-1] - int(early and factor == 2)
+        starts.append(begin)
+        stops.append(begin + frames*factor)
+        shifts.append(shifts[-1]+frames*factor)
+
+    def original(tick):
+        index = bisect_right(starts, tick)
+        if index and tick < stops[index-1]:
+            return None
+        return tick - shifts[index]
+
+    def walk(channel):
+        return _walk_bones(channel, cuts, starts, stops, shifts, original, factor, half_steps)
+
+    bones = _compact_bones(blocks[0], cuts, starts, stops, factor, half_steps, walk)
+    if bones is None:
+        bones = walk(blocks[0])
 
     # IK switches are deltas. Keep the final state of any changes during a
     # discarded interval at the first delivered post-cut tick. Facial and

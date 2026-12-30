@@ -72,7 +72,14 @@ def camera_cut_frames(frames):
 def _restore_cut_samples(curve, holds):
     """Use a neighboring baked pose at identified 60 Hz cut samples only."""
     points = curve.keyframe_points
-    times = [key.co.x for key in points]
+    # A 60 Hz bake may have thousands of keys and only a few cut pairs.
+    # Fetch the same float32 abscissae without building an RNA object per key.
+    if len(points) >= 32:
+        coords = np.empty((len(points), 2), dtype=np.float32)
+        points.foreach_get('co', coords.ravel())
+        times = coords[:, 0].tolist()
+    else:
+        times = [key.co.x for key in points]
     if not times:
         return
     indexed = {t: i for i, t in enumerate(times)}
@@ -101,13 +108,16 @@ def _restore_cut_samples(curve, holds):
         return
     for t, (value, mode) in sorted(inserts.items()):
         points.insert(t, value, options={'FAST'}).interpolation = mode
-    # Insertions can reallocate Blender's key array. Take fresh RNA references.
-    keys = {key.co.x: key for key in points}
+    # Only insertion can change the indices. Never keep a key reference
+    # across an insertion. For complete tracks, reuse the original indices.
+    if inserts:
+        indexed = {key.co.x: i for i, key in enumerate(points)}
     interpolation = 'CONSTANT' if curve.data_path.endswith('.mmd_ik_toggle') else 'LINEAR'
     for middle, (start, value) in replace.items():
-        keys[middle].co.y = value
-        keys[middle].interpolation = interpolation
-        keys[start].interpolation = interpolation
+        key = points[indexed[middle]]
+        key.co.y = value
+        key.interpolation = interpolation
+        points[indexed[start]].interpolation = interpolation
     curve.update()
 
 
@@ -140,7 +150,7 @@ def retime_action_60fps(action, cut_frames=(), curve_cut_frames=None, curve_samp
         if scoped_cuts and curve_cut_frames:
             # A native bridge bake can contain an explicit in-between pose.
             # Keep the endpoint in place and replace just the middle sample.
-            existing = set(original)
+            existing = set(original.tolist() if bulk else original)
             discrete = curve.data_path.endswith('.mmd_ik_toggle')
             dense = {frame for frame in scoped_cuts
                      if (_key_time(frame - .5) in existing and _key_time(frame) in existing)
@@ -247,7 +257,42 @@ def remove_unused_replaced_actions(actions):
     return removed
 
 
-def _reset_pose(context, armature):
+def _nested_dispatch():
+    # Blender 3.6's own ops.py uses this dispatcher under the public wrapper.
+    # Only nested operators inside an active import can defer the wrapper's
+    # per-command view-layer refresh. No global override or change to undo.
+    if bpy.app.version[:2] == (3, 6):
+        try:
+            from bpy.ops import _op_call
+            if callable(_op_call):
+                return _op_call
+        except (AttributeError, ImportError):
+            pass
+    return None
+
+
+def can_group_pose_reset(context, armature):
+    """Intermediate refreshes are only redundant for a simple local pose."""
+    if (_nested_dispatch() is None or context.mode != 'OBJECT' or armature.mode != 'OBJECT'
+            or armature.library or armature.override_library or armature.hide_select
+            or not armature.visible_get(view_layer=context.view_layer)):
+        return False
+    if any(ob.mode == 'POSE' for ob in context.view_layer.objects if ob.type == 'ARMATURE'):
+        return False
+    ad = armature.animation_data
+    if ad:
+        if ad.nla_tracks or getattr(ad, 'use_tweak_mode', False):
+            return False
+        if ad.action and any(not fc.data_path.startswith('pose.bones[') for fc in ad.action.fcurves):
+            return False
+        # Constraint limits do not key the underlying pose; driven pose
+        # transforms or animated object-level properties require the barriers.
+        if any('.constraints[' not in fc.data_path for fc in ad.drivers):
+            return False
+    return True
+
+
+def _reset_pose(context, armature, *, group=False):
     """Reset existing pose without generating new keys as a side effect.
 
     Blender 3.6's native clear-transform operator also runs the automatic
@@ -262,12 +307,12 @@ def _reset_pose(context, armature):
     previous_auto_key = settings.use_keyframe_insert_auto
     try:
         settings.use_keyframe_insert_auto = False
-        return _reset_pose_without_autokey(context, armature)
+        return _reset_pose_without_autokey(context, armature, group=group)
     finally:
         settings.use_keyframe_insert_auto = previous_auto_key
 
 
-def _reset_pose_without_autokey(context, armature):
+def _reset_pose_without_autokey(context, armature, *, group=False):
     if armature is None:
         return set()
     retired = _remove_channels(armature, lambda fc: fc.data_path.startswith('pose.bones['))
@@ -290,16 +335,24 @@ def _reset_pose_without_autokey(context, armature):
         armature.data.layers = [True]*32
         with context.temp_override(object=armature, active_object=armature, pose_object=armature,
                                    selected_objects=[armature], selected_editable_objects=[armature]):
+            nested = _nested_dispatch() if group else None
+
+            def invoke(operator, **properties):
+                if nested is None:
+                    return operator(**properties)
+                # Same mode changes, native clear commands and tool settings.
+                # transforms_clear requests an evaluated depsgraph itself.
+                return nested(operator.idname_py(), None, properties)
+
             if armature.mode != 'POSE':
-                bpy.ops.object.mode_set(mode='POSE')
-            # Native menu operations requested by the user, including reset of
-            # unkeyed pose properties. The identity pass includes locked bones.
-            bpy.ops.pose.transforms_clear()
-            bpy.ops.pose.user_transforms_clear(only_selected=False)
+                invoke(bpy.ops.object.mode_set, mode='POSE')
+            invoke(bpy.ops.pose.transforms_clear)
+            invoke(bpy.ops.pose.user_transforms_clear, only_selected=False)
+            identity = Matrix.Identity(4)
             for bone in armature.pose.bones:
-                bone.matrix_basis = Matrix.Identity(4)
+                bone.matrix_basis = identity
             if armature.mode != mode:
-                bpy.ops.object.mode_set(mode=mode)
+                invoke(bpy.ops.object.mode_set, mode=mode)
     finally:
         if armature.mode != mode:
             with context.temp_override(object=armature, active_object=armature):
@@ -316,14 +369,15 @@ def _reset_pose_without_autokey(context, armature):
     return retired
 
 
-def clear_armature_motion(context, armature):
+def clear_armature_motion(context, armature, *, group=False):
     """Reset just the selected armature, leaving model morphs untouched."""
-    retired = _reset_pose(context, armature)
-    context.view_layer.update()
+    retired = _reset_pose(context, armature, group=group)
+    if not group:
+        context.view_layer.update()
     return retired
 
 
-def clear_model_motion(context, root, *, bones=True):
+def clear_model_motion(context, root, *, bones=True, group=False):
     rig = Model(root)
     meshes = list(rig.meshes())
     placeholder = rig.morph_slider.placeholder()
@@ -357,5 +411,6 @@ def clear_model_motion(context, root, *, bones=True):
             key.value = 0.0
     if bones:
         retired.update(_reset_pose(context, rig.armature()))
-    context.view_layer.update()
+    if not group:
+        context.view_layer.update()
     return retired

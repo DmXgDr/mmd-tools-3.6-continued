@@ -27,23 +27,49 @@ def _scene_animation_owners(scene):
                 pending.extend(collection.all_objects)
 
 
-def _animation_ends(owner):
+def _animation_ends(owner, *, importing=False):
     animation = getattr(owner, 'animation_data', None)
     if not animation:
         return
     tracks = list(animation.nla_tracks) if animation.use_nla else []
     solo = any(t.is_solo for t in tracks)
+    # Auto-ranging a VMD is not a general-purpose timeline command.
+    # Keep object transforms, display/IK, camera and real morph animation;
+    # a custom control or a deleted bone must not extend the imported shot.
+    performer = armature = False
+    if importing and isinstance(owner, bpy.types.Object):
+        if owner.type == 'ARMATURE':
+            from .core.model import Model
+            armature = Model.findRoot(owner) is not None
+        performer = armature or owner.mmd_type == 'ROOT'
+
+    def contributes(curve):
+        if curve.mute or (curve.group and curve.group.mute):
+            return False
+        if not (curve.keyframe_points or curve.sampled_points):
+            return False
+        if performer:
+            path = curve.data_path
+            if path.startswith('["'):
+                return False
+            if armature and path.startswith('pose.bones['):
+                try:
+                    owner.path_resolve(path, False)
+                except (ValueError, AttributeError):
+                    return False
+        return True
+
     if animation.action and not solo:
         for curve in animation.action.fcurves:
-            if curve.mute or (curve.group and curve.group.mute):
-                continue
-            if curve.keyframe_points or curve.sampled_points:
+            if contributes(curve):
                 yield curve.range()[1]
     for track in tracks:
         if track.mute or (solo and not track.is_solo):
             continue
         for strip in track.strips:
             if not strip.mute:
+                if performer and strip.action and not any(contributes(c) for c in strip.action.fcurves):
+                    continue
                 # Includes offsets, repeat, scale, animated time and meta bounds.
                 yield strip.frame_end
 
@@ -100,6 +126,13 @@ def _playback_owners(scene, view_layer, imported):
     owners = set()
     def add(obj):
         owners.add(obj)
+        # An MMD shot stores position, rotation, angle and perspective on
+        # the rig, and distance on the camera object. Camera.data carries
+        # Blender optics (e.g. an old DOF Action or NLA strip), not VMD
+        # timing. Keep the object and its parent, but not their lens effects.
+        # Ordinary Blender cameras still contribute their data animations.
+        if obj.type == 'CAMERA' and obj.parent and obj.parent.mmd_type == 'CAMERA':
+            return
         if obj.data:
             owners.add(obj.data)
             keys = getattr(obj.data, 'shape_keys', None)
@@ -134,7 +167,7 @@ def setupFrameRanges(end_only=True, skip_unused=True, *, imported=()):
     """Both entry points use the same playback clock and retain start frames."""
     scene = bpy.context.scene
     owners = _playback_owners(scene, bpy.context.view_layer, imported)
-    end = max((frame for owner in owners for frame in _animation_ends(owner)), default=scene.frame_start)
+    end = max((frame for owner in owners for frame in _animation_ends(owner, importing=bool(imported))), default=scene.frame_start)
     set_scene_end(scene, end)
 
 

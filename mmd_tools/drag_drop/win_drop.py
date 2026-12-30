@@ -83,19 +83,31 @@ def paths_from_data(data):
         release_medium(C.byref(medium))
 
 
-def windows():
+_current_thread = api(C.WinDLL('kernel32'), 'GetCurrentThreadId', DWORD)
+
+
+def windows(expected=None):
     result = []
+    own_pid = os.getpid()
     enumtype = CALL(W.BOOL, W.HWND, W.LPARAM)
     @enumtype
     def visit(hwnd, unused):
         pid = DWORD()
         getpid(hwnd, C.byref(pid))
-        if pid.value == os.getpid():
+        if pid.value == own_pid:
             name = C.create_unicode_buffer(256)
             getclass(hwnd, name, 256)
             if name.value == 'GHOST_WindowClass':
                 result.append(hwnd)
         return True
+    # Blender owns the GHOST windows on its UI thread. Avoid a Python
+    # callback per desktop window every quarter second. Never assume the
+    # window count is stable across file browsers, pop-outs or other builds.
+    if expected:
+        on_thread = api(user, 'EnumThreadWindows', W.BOOL, DWORD, enumtype, W.LPARAM)
+        if on_thread(_current_thread(), visit, 0) and len(result) == expected:
+            return result
+        result.clear()
     api(user, 'EnumWindows', W.BOOL, enumtype, W.LPARAM)(visit, 0)
     return result
 
@@ -227,8 +239,8 @@ class Bridge:
         self.accept, self.receive = accept, receive
         self.errors = []
 
-    def sync(self):
-        handles = set(windows())
+    def sync(self, expected=None):
+        handles = set(windows(expected))
         for hwnd in list(self.targets):
             if hwnd not in handles:
                 self.targets.pop(hwnd).close()

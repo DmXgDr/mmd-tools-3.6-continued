@@ -315,11 +315,19 @@ class BoneAnimation(_AnimationBase):
     def frameClass():
         return BoneFrameKey
 
-    def load_for_import(self, fin):
+    def load_for_import(self, fin, *, bridge_batch=False, allow_sparse=False):
         """Read fixed-width records in blocks for the importer's read-only tracks."""
         count, = struct.unpack('<I', fin.read(4))
         logging.info('loading %s... %d', self.__class__.__name__, count)
         decode = lru_cache(maxsize=1024)(_toShiftJisString)
+        if bridge_batch:
+            from .dense_bridge import read_tracks
+            start = fin.tell()
+            packed = read_tracks(fin, count, decode, _ImportBoneFrameKey, allow_sparse=allow_sparse)
+            if packed is not None:
+                self.update(packed)
+                return
+            fin.seek(start)
         # Baked files often repeat the identical 64 handle bytes for every key.
         # Share immutable signed controls for import; File.load() keeps handing
         # editors independently mutable lists on its normal public path.
@@ -484,7 +492,9 @@ class File:
                     elif args.get('first_channel_keys_only') and isinstance(section, _AnimationBase):
                         section.load_first_channel_keys(fin, section.name_record)
                     elif args.get('compact_bone_keys') and isinstance(section, BoneAnimation):
-                        section.load_for_import(fin)
+                        section.load_for_import(
+                            fin, bridge_batch=args.get("bridge_batch", False) and not args.get("fingerprint"),
+                            allow_sparse=args.get("bridge_sparse", False))
                     else:
                         section.load(fin)
                 except struct.error as exc:

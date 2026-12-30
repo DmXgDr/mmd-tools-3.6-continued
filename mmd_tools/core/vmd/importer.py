@@ -14,6 +14,7 @@ from mathutils import Vector, Quaternion
 from mmd_tools import utils
 from mmd_tools.bpyutils import matmul
 from mmd_tools.core import vmd
+from .dense_bridge import PackedTrack
 from mmd_tools.core.camera import MMDCamera
 from mmd_tools.core.lamp import MMDLamp
 
@@ -29,7 +30,7 @@ def _prepare_dense_handles(action, tracks, margin):
     if bpy.app.version[:2] != (3, 6):
         return False
     dense = [(curve, len(frames) + int(margin > 1)) for _, frames, _, curves, _ in tracks
-             if len(frames) >= 32 for curve in curves]
+             if len(frames) >= 16 for curve in curves]
     if sum(size for _, size in dense) < 65536:
         return False
     context = bpy.context
@@ -41,11 +42,21 @@ def _prepare_dense_handles(action, tracks, margin):
         filters = area.spaces.active.dopesheet
         return not (filters.filter_text or filters.filter_collection or filters.show_only_errors)
 
-    timeline = next(((win, area) for win in context.window_manager.windows for area in win.screen.areas
+    windows = list(context.window_manager.windows)
+    timeline = next(((win, win.screen, area) for win in windows for area in win.screen.areas
                      if accepts_new_action(area)), None)
+    if timeline is None and windows:
+        # A maximized viewport can hide every visible timeline. A local,
+        # inactive workspace timeline also works as a 3.6 operator context.
+        # Never switch a window, retype an area or use a pinned Action editor.
+        active_screens = {win.screen for win in windows}
+        timeline = next(((context.window or windows[0], screen, area)
+                         for screen in bpy.data.screens
+                         if not screen.library and not screen.is_temporary and screen not in active_screens
+                         for area in screen.areas if accepts_new_action(area)), None)
     if timeline is None:
         return False
-    window, area = timeline
+    window, screen, area = timeline
     region = next((r for r in area.regions if r.type == 'WINDOW'), None)
     if region is None:
         return False
@@ -65,21 +76,28 @@ def _prepare_dense_handles(action, tracks, margin):
             curve.keyframe_points.add(size)
         first = dense[0][0].keyframe_points[0]
         left, right = first.handle_left_type, first.handle_right_type
-        # Blender 3.6's bpy.ops updates the active window's depsgraph before
-        # and after an operation. Apply the isolated context to the operator
-        # itself, leaving those window updates on their own scene/view layer.
-        override = dict(window=window, screen=window.screen, area=area, region=region,
+        # The Timeline copies this filter from the context scene. Match it
+        # on the temporary scene to leave the user's editor settings intact.
+        scene.show_keys_from_selected_only = area.spaces.active.dopesheet.show_only_selected
+        override = dict(window=window, screen=screen, area=area, region=region,
                         scene=scene, view_layer=layer, object=owner, active_object=owner)
         if bpy.ops.action.handle_type.poll(override):
-            bpy.ops.action.handle_type(override, 'EXEC_DEFAULT', False, type='FREE')
+            # This isolated owner and its newly allocated keys are unrelated
+            # to the user's action. Do not flush their entire stage here.
+            from .import_options import _nested_dispatch
+            nested = _nested_dispatch()
+            if nested is None:
+                bpy.ops.action.handle_type(override, 'EXEC_DEFAULT', False, type='FREE')
+            else:
+                nested('action.handle_type', override, {'type': 'FREE'}, 'EXEC_DEFAULT', False)
         # Timeline filters can hide entire channels. If any were skipped,
         # rebuild from empty collections using the regular RNA writer.
         for curve, size in dense:
             keys = curve.keyframe_points
             if len(keys) != size or keys[0].handle_right_type != 'FREE' or keys[-1].handle_left_type != 'FREE':
                 return False
-            keys[0].handle_left_type = left
-            keys[-1].handle_right_type = right
+            # The outer handles end up FREE on every imported curve.
+            # Only the gap before the first sample keeps Blender's defaults.
             if margin > 1:
                 keys[0].handle_right_type = right
                 keys[1].handle_left_type = left
@@ -101,6 +119,74 @@ def _prepare_dense_handles(action, tracks, margin):
     return ready
 
 
+def _write_regular_block(curves, samples, frames, defaults, indices, margin, scale, scratch):
+    """Write one packed bone at a time. Only reuse the grid, never action data.
+
+    Requires fresh FREE handles, a constant interpolation block and consecutive
+    samples. Retain 3.6 float coordinates and the scalar writer's double math.
+    """
+    gap = int(margin > 1)
+    n = len(frames) + gap
+    controls = tuple(frames.control[i:i+16:4] for i in indices)
+    grid = (n, frames.start, frames.step, margin, scale, controls)
+    buffers = scratch.get(grid)
+    if buffers is None:
+        # Physics and motion bones usually alternate between two lengths.
+        # Keep only four local grids; never grow with the number of bones.
+        if len(scratch) >= 4:
+            scratch.pop(next(iter(scratch)))
+        enums = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items
+        linear, bezier = enums['LINEAR'].value, enums['BEZIER'].value
+        selected = np.asarray(controls, dtype=np.int8)
+        modes = np.empty((len(curves), n), dtype=np.int8)
+        data = np.empty((3, len(curves), n, 2), dtype=np.float32)
+        co, left, right = data
+        t = co[0, :, 0]
+        t[0] = 1
+        t[gap:] = (np.arange(len(frames), dtype=np.float64) + frames.start) * frames.step + margin
+        t *= scale
+        co[:, :, 0] = t
+        start = t[gap:-1].astype(np.float64)
+        step = (t[gap+1:].astype(np.float64) - start) / 127.0
+        for axis, (x1, y1, x2, y2) in enumerate(selected):
+            right[axis, gap:-1, 0] = start + step * x1
+            left[axis, gap+1:, 0] = start + step * x2
+            modes[axis, 0] = linear
+            modes[axis, gap:-1] = linear if x1 == y1 and x2 == y2 else bezier
+        left[:, 0, 0] = t[0] - scale
+        right[:, -1, 0] = t[-1] + scale
+        # Limit large per-bone allocations. Reuse the double workspace even
+        # when the location axes map differently but have identical handles.
+        workspace = np.empty((3, len(frames)), dtype=np.float64)
+        buffers = scratch[grid] = data, modes, enums, workspace
+    (co, left, right), modes, enums, workspace = buffers
+    if gap:
+        co[:, 0, 1] = defaults
+    co[:, gap:, 1] = samples.T
+    y, dy, temp = workspace[0], workspace[1, :-1], workspace[2, :-1]
+    # Vector((x, y)) + Vector((width, 0)) also normalizes negative zero.
+    left[:, 0, 1] = co[:, 0, 1] + np.float32(0)
+    right[:, -1, 1] = co[:, -1, 1] + np.float32(0)
+    for axis, curve in enumerate(curves):
+        keys = curve.keyframe_points
+        keys.foreach_set('co', co[axis].ravel())
+        modes[axis, -1] = enums[keys[-1].interpolation].value
+        keys.foreach_set('interpolation', modes[axis])
+        y[:] = samples[:, axis]
+        np.subtract(y[1:], y[:-1], out=dy)
+        dy /= 127.0
+        for handle, cp in ((right[axis, gap:-1, 1], controls[axis][1]),
+                           (left[axis, gap+1:, 1], controls[axis][3])):
+            np.multiply(dy, cp, out=temp)
+            np.add(y[:-1], temp, out=temp)
+            handle[:] = temp
+        if gap:
+            right[axis, 0] = keys[0].handle_right
+            left[axis, 1] = keys[1].handle_left
+        keys.foreach_set('handle_right', right[axis].ravel())
+        keys.foreach_set('handle_left', left[axis].ravel())
+
+
 def _write_bone_channels(curves, samples, keyframes, default_values, indices, margin, time_scale=1,
                          handles_ready=False):
     """Bulk RNA writes for long tracks. Keep Blender's float32 key coordinates
@@ -110,17 +196,24 @@ def _write_bone_channels(curves, samples, keyframes, default_values, indices, ma
     values = np.empty((size, len(curves)), dtype=np.float32)
     if offset:
         values[0] = default_values
-    values[offset:] = [(*loc, *rot) for loc, rot in samples]
+    packed = isinstance(keyframes, PackedTrack)
+    values[offset:] = samples if packed else [(*loc, *rot) for loc, rot in samples]
     times = np.empty(size, dtype=np.float32)
     if offset:
         times[0] = 1
-    times[offset:] = [k.frame_number + margin for k in keyframes]
+    if packed:
+        ticks = keyframes.ticks
+        if ticks is None:
+            ticks = np.arange(len(keyframes), dtype=np.float64) + keyframes.start
+        times[offset:] = ticks.astype(np.float64, copy=False) * keyframes.step + margin
+    else:
+        times[offset:] = [k.frame_number + margin for k in keyframes]
     if time_scale != 1:
         times *= time_scale
     # Dense bridge tracks usually share one interpolation pattern. Broadcast
     # that one row across the whole track; authored tracks can vary by key.
-    first_control = keyframes[1].interp
-    if all(key.interp is first_control for key in keyframes[1:]):
+    first_control = keyframes.control if packed else keyframes[1].interp
+    if packed or all(key.interp is first_control for key in keyframes[1:]):
         controls = np.asarray(first_control[::4], dtype=np.int8).reshape(1, 4, 4)
     else:
         controls = np.asarray([k.interp[::4] for k in keyframes[1:]], dtype=np.int8).reshape(-1, 4, 4)
@@ -129,7 +222,9 @@ def _write_bone_channels(curves, samples, keyframes, default_values, indices, ma
     interpolation_types = bpy.types.Keyframe.bl_rna.properties['interpolation'].enum_items
     linear_type = interpolation_types['LINEAR'].value
     bezier_type = interpolation_types['BEZIER'].value
-    interpolations = np.empty(size, dtype=np.uint8)
+    # On Blender 3.6 the interpolation RNA channel uses signed bytes.
+    # Matching the buffer type avoids per-key coercion in foreach_set.
+    interpolations = np.empty(size, dtype=np.int8 if bpy.app.version[:2] == (3,6) else np.uint8)
     start_t = times[offset:-1].astype(np.float64)
     step_t = (times[offset+1:].astype(np.float64) - start_t) / 127.0
     interpolations[0] = linear_type
@@ -248,6 +343,9 @@ class BoneConverter:
         if invert:
             self.__mat.invert()
         self.convert_interpolation = _InterpolationHelper(self.__mat).convert
+
+    def packed_values(self, keys, prev):
+        return keys.values(self.__mat, self.__scale, prev)
 
     def convert_location(self, location):
         return (self.__mat @ Vector(location)) * self.__scale
@@ -436,7 +534,9 @@ class VMDImporter:
             cut_source_path=None, cut_source_rate=30, match_only=False, sections=None, fingerprint=False):
         self.__vmdFile = vmd.File()
         self.__vmdFile.load(filepath=filepath, first_channel_keys_only=match_only, compact_bone_keys=True,
-                            sections=sections, fingerprint=fingerprint)
+                            sections=sections, fingerprint=fingerprint,
+                            bridge_batch=cut_source_path is not None and not use_mirror and not use_pose_mode,
+                            bridge_sparse=source_rate == 30)
         self.source_digest = self.__vmdFile.source_digest
         self.__half_frames = source_rate == 60
         if source_rate == 60:
@@ -444,6 +544,9 @@ class VMDImporter:
             # Half frames remain representable in every Blender F-Curve.
             for tracks in (self.__vmdFile.boneAnimation, self.__vmdFile.shapeKeyAnimation):
                 for keys in tracks.values():
+                    if isinstance(keys, PackedTrack):
+                        keys.step = .5
+                        continue
                     for key in keys:
                         key.frame_number *= .5
             for track in (self.__vmdFile.propertyAnimation, self.__vmdFile.cameraAnimation, self.__vmdFile.lampAnimation):
@@ -487,7 +590,7 @@ class VMDImporter:
         if cut_source_path and (self.__repair_bone_cuts or self.__repair_morph_cuts):
             try:
                 source = vmd.File()
-                source.load(filepath=cut_source_path, compact_bone_keys=True, sections=sections)
+                source.load(filepath=cut_source_path, compact_bone_keys=True, sections=sections, bridge_batch=True)
                 self.__cut_source = source
                 if cut_source_rate == 60 and source_rate == 30 and self.__repair_morph_cuts:
                     # A 30 Hz intermediary cannot represent an authored odd
@@ -649,6 +752,14 @@ class VMDImporter:
             bone = pose_bones.get(name)
             if bone is None or bone.name in physical:
                 continue
+            # A continuous 60 Hz track has consecutive half-frame intervals,
+            # so it cannot contain a one-frame interval eligible for repair.
+            # Always inspect authored tracks separately, including real jumps.
+            if not authored and isinstance(keys, PackedTrack) and keys.ticks is None and keys.step == .5:
+                continue
+            if authored and isinstance(keys, PackedTrack) and not keys.may_have_cut():
+                self.__source_cut_cache['bone'][name] = set()
+                continue
             cuts = self.__motion_cut_frames('bone', name, keys, authored=authored)
             if cuts:
                 events[name] = cuts
@@ -727,6 +838,7 @@ class VMDImporter:
         mode = bone.rotation_mode
         compatible_quaternion = self.__minRotationDiff
         class _ConverterWrap:
+            packed_values = getattr(converter, 'packed_values', None)
             convert_location = converter.convert_location
             convert_interpolation = converter.convert_interpolation
             if mode == 'QUATERNION':
@@ -875,6 +987,8 @@ class VMDImporter:
             tracks.append((name, keyFrames, bone, fcurves, bone_rotation))
 
         handles_ready = self.__bridge_result and not preserved and _prepare_dense_handles(action, tracks, self.__frame_margin)
+        written_endpoints = set()
+        scratch = {}
         for name, keyFrames, bone, fcurves, bone_rotation in tracks:
             num_frame = len(keyFrames)
             reference = self.__pose_reference.get(bone.as_pointer())
@@ -905,6 +1019,25 @@ class VMDImporter:
 
             converter = self.__getBoneConverter(bone)
             indices = tuple(converter.convert_interpolation((0, 16, 32))) + (48,) * len(bone_rotation)
+            if isinstance(keyFrames, PackedTrack):
+                packed = None
+                if (bone.rotation_mode == 'QUATERNION' and not reference and not self.__mirror
+                        and self.__bone_util_cls is BoneConverter):
+                    packed = converter.packed_values(keyFrames, bone_rotation if extra_frame else None)
+                if packed is not None:
+                    scale_time = self.__bridge_result and self.__convert_to_60fps and not (
+                        output_cuts.get(name) or source_cuts.get(name))
+                    if handles_ready and keyFrames.ticks is None and 16 <= num_frame <= 8192:
+                        _write_regular_block(fcurves, packed, keyFrames, default_values, indices,
+                                             self.__frame_margin, 2 if scale_time else 1, scratch)
+                        written_endpoints.update(fcurves)
+                    else:
+                        _write_bone_channels(fcurves, packed, keyFrames, default_values, indices,
+                                             self.__frame_margin, 2 if scale_time else 1, handles_ready=handles_ready)
+                    if scale_time:
+                        scaled_curves.update(fcurves)
+                    continue
+                keyFrames = list(keyFrames)
             keyFrames.sort(key=lambda x:x.frame_number)
             def transformed_keys():
                 prev_rot = bone_rotation if extra_frame else None
@@ -923,10 +1056,12 @@ class VMDImporter:
                         last_rotation = rotation
                     yield loc, prev_rot
 
-            if num_frame >= 32:
+            # A short bridge clip can still have hundreds of thousands
+            # of points. Keep its original transform and retiming order.
+            if num_frame >= 32 or (self.__bridge_result and num_frame >= 16):
                 # Dense bridge curves without an authored cut can be written
                 # directly on the destination timeline, handles included.
-                scale_time = self.__bridge_result and self.__convert_to_60fps and not (
+                scale_time = num_frame >= 32 and self.__bridge_result and self.__convert_to_60fps and not (
                     output_cuts.get(name) or source_cuts.get(name))
                 _write_bone_channels(fcurves, transformed_keys(), keyFrames, default_values, indices,
                                      self.__frame_margin, 2 if scale_time else 1, handles_ready=handles_ready)
@@ -955,7 +1090,7 @@ class VMDImporter:
                 prev_kps = curr_kps
 
         for c in action.fcurves:
-            if c not in preserved:
+            if c not in preserved and c not in written_endpoints:
                 self.__fixFcurveHandles(c, 2 if c in scaled_curves else 1)
 
         has_transforms = len(action.fcurves) > len(preserved)
