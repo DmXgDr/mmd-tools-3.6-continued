@@ -158,7 +158,8 @@ def preferred_fps(context):
     addon = context.preferences.addons.get('mmd_tools')
     pref = addon.preferences.vmd_frame_preference if addon else 'SCENE'
     if pref == 'SCENE':
-        return 60 if auto_scene_setup.is_60_fps(context.scene) else 30
+        from . import bridge_bake
+        return bridge_bake.pending_fps(context.scene) or (60 if auto_scene_setup.is_60_fps(context.scene) else 30)
     return int(pref)
 
 

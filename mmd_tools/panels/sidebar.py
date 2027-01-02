@@ -181,7 +181,13 @@ class MMDToolsModelSetupPanel(bpy.types.Panel):
     @staticmethod
     def draw_station_physics(box, mmd_root_object):
         mmd_root = mmd_root_object.mmd_root
-        from mmd_tools.operators import timeline_physics
+        from mmd_tools.operators import bridge_bake, timeline_physics
+        from mmd_tools.core.bake_sources import station_blocker
+        arm = model.FnModel.find_armature(mmd_root_object)
+        blocked = ('内置桥正在烘焙，请稍候' if bridge_bake.busy_for(mmd_root_object)
+                   else station_blocker(mmd_root_object, arm))
+        if blocked:
+            box.label(text=blocked, icon='INFO')
         warmup = box.column()
         warmup.enabled = not (timeline_physics.active() and timeline_physics.owns(model.FnModel.find_armature(mmd_root_object)))
         warmup.prop(mmd_root, 'physics932_use_rest_transition')
@@ -194,18 +200,22 @@ class MMDToolsModelSetupPanel(bpy.types.Panel):
         if timeline_physics.active():
             box.operator('mmd_tools.stop_preview_physics932', icon='PAUSE')
         else:
-            box.operator('mmd_tools.preview_physics932', icon='PLAY')
+            preview = box.row()
+            preview.enabled = not blocked
+            preview.operator('mmd_tools.preview_physics932', icon='PLAY')
         if timeline_physics.label():
             box.label(text=timeline_physics.label())
-        box.operator('mmd_tools.bake_physics932')
+        bake = box.row()
+        bake.enabled = not blocked
+        bake.operator('mmd_tools.bake_physics932')
         rigid_group = model.FnModel.find_rigid_group(mmd_root_object)
         if not rigid_group or not rigid_group.children:
             box.operator('mmd_tools.supplement_physics')
-        if mmd_root.physics932_result:
-            arm = model.FnModel.find_armature(mmd_root_object)
-            using = arm and arm.animation_data and arm.animation_data.action == mmd_root.physics932_result
+        current = arm.animation_data.action if arm and arm.animation_data else None
+        if mmd_root.physics932_result and current in (mmd_root.physics932_result, mmd_root.physics932_original):
+            using = current == mmd_root.physics932_result
             control = box.row()
-            control.enabled = bool(using) or not mmd_root.is_built
+            control.enabled = not bridge_bake.busy_for(mmd_root_object) and (using or not (blocked or mmd_root.is_built))
             control.operator('mmd_tools.switch_physics932', text='恢复原动作' if using else '使用烘焙动作').original = bool(using)
         if mmd_root.is_built:
             from mmd_tools.operators.physics932 import legacy_conflict

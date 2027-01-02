@@ -155,7 +155,10 @@ def tick():
             paths, route = _incoming.popleft()
             _jobs.extend(group_jobs(paths, route))
         from ..operators import bridge_bake
-        if not _busy and not bridge_bake.pending_model() and not bridge_bake._job and not file_browser_open() and _jobs:
+        # A VMD dialog must open against the current selection, not whatever
+        # happens to be selected several seconds later when the bridge returns.
+        if (_jobs and not _busy and not bridge_bake.pending_model() and not file_browser_open()
+                and (not bridge_bake._job or _jobs[0][0] == 'import_vmd')):
             name, paths, route = _jobs.popleft()
             override = context_for(route)
             if not override:

@@ -324,6 +324,7 @@ class VmdImport:
         name='烘焙设置', default=False, options={'HIDDEN', 'SKIP_SAVE'})
     bridge_name_map: bpy.props.StringProperty(options={'HIDDEN','SKIP_SAVE'})
     bridge_result_file: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    bridge_keep_morphs: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     bridge_result_rate: bpy.props.IntProperty(default=30, options={'HIDDEN', 'SKIP_SAVE'})
     bridge_cut_source: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     bridge_cut_source_rate: bpy.props.IntProperty(default=30, options={'HIDDEN', 'SKIP_SAVE'})
@@ -496,6 +497,8 @@ class VmdImport:
         prop(timing, 'motion_timeline_fps', expand=True)
         if target:
             prop(layout, 'bridge_bake')
+            if bridge_bake._job and self.bridge_bake:
+                layout.label(text='内置桥正忙，取消勾选可直接导入动作', icon='INFO')
         if target and self.bridge_bake:
             model = target.mmd_root
             layout.label(text=bridge_bake.import_rate_summary(target_60, bake_setting=model.bridge_rate))
@@ -531,13 +534,13 @@ class VmdImport:
                 prop(layout, 'replace_motion_audio')
                 if self.replace_motion_audio:
                     layout.label(text='将替换当前场景所有声音条带', icon='INFO')
-                from ..audio_transfer import candidates, resolve_motion_audio, AudioError
+                from ..audio_transfer import audio_label, candidates, resolve_motion_audio, AudioError
                 if paths:
                     files = candidates(self, paths)
                     if len(files) > 1:prop(layout, 'motion_audio_choice')
                     try:
                         audio = resolve_motion_audio(self, paths)
-                        layout.label(text='音频：' + os.path.basename(audio) if audio else '未唯一匹配音频，将跳过音频、继续导入动作')
+                        layout.label(text=audio_label(audio, len(files) > 1))
                     except AudioError:
                         layout.label(text='同目录有多个音频，请选择。', icon='INFO')
         prop(layout, 'use_NLA')
@@ -608,11 +611,16 @@ class VmdImport:
             participants = set().union(*(vmd_profiles.selection_for(context, mode) for mode in modes))
             participants.update(r for obj in tuple(participants) if obj.type == 'ARMATURE'
                                 for r in (mmd_model.Model.findRoot(obj),) if r)
+            # Only a real, committed face-only import can advance the in-flight
+            # guard. Never clear an earlier edit by taking a fresh snapshot.
+            face_job = bridge_bake.before_face_import(participants) if 'MORPH' in modes and 'MOTION' not in modes else None
+            imported_faces = set()
+            previous_fps = (context.scene.render.fps, context.scene.render.fps_base)
             transaction = ImportTransaction(context, participants, include_armatures='MOTION' in modes)
             with transaction:
                 if defer_gc:
                     gc.disable()
-                result = self._execute_motion(context, pending_sources, plans, display_policies)
+                result = self._execute_motion(context, pending_sources, plans, display_policies, imported_faces)
                 if result == {'FINISHED'}:
                     transaction.commit()
         except Exception as error:
@@ -637,9 +645,13 @@ class VmdImport:
             for root, (source_path, composite, target_60, digest) in pending_sources.items():
                 bridge_bake.remember_source(root, source_path, self, target_60, digest)
                 root['_bridge_composite'] = composite
+            if not self.bridge_result_file and previous_fps != (context.scene.render.fps, context.scene.render.fps_base):
+                bridge_bake.accept_import_fps(context.scene, previous_fps)
+            if face_job and face_job['root'] in imported_faces:
+                bridge_bake.after_face_import(face_job)
         return result
 
-    def _execute_motion(self, context, pending_sources, plans, display_policies):
+    def _execute_motion(self, context, pending_sources, plans, display_policies, imported_faces):
         from ..core.vmd.import_options import selected_model_roots, clear_model_motion, clear_armature_motion, remove_unused_replaced_actions
         modes = {mode for _, mode in plans if mode}
         if not self.properties.is_property_set('convert_to_60fps'):
@@ -685,7 +697,8 @@ class VmdImport:
             selected_objects = vmd_profiles.selection_for(context, mode)
             target_tracks = {track for obj in selected_objects for track in vmd_profiles.capabilities(obj)}
             selected_roots = [obj for obj in selected_objects if obj.mmd_type == 'ROOT']
-            include_face = mode == 'MORPH' or (mode == 'MOTION' and 'morph' in tracks and bool(selected_roots))
+            include_face = mode == 'MORPH' or (mode == 'MOTION' and 'morph' in tracks and bool(selected_roots)
+                                                and not (self.bridge_result_file and self.bridge_keep_morphs))
             root_members = {}
             morph_blocked = {}
             for root in selected_roots:
@@ -755,6 +768,14 @@ class VmdImport:
             if importer.property_only:
                 compatible_roots.clear()
                 compatible_armatures.clear()
+            if compatible_armatures:
+                from . import bridge_bake
+                for armature in compatible_armatures:
+                    owner = mmd_model.Model.findRoot(armature)
+                    if owner and (self.bridge_result_file or
+                                  bridge_bake._same_source(filepath, owner.get('_bridge_last_file'))):
+                        bridge_bake._check_local_physics(owner, replace=not (self.use_NLA or self.use_pose_mode))
+                        importer.bridge_targets.add(armature)
             display_targets = set()
             if mode == 'MOTION':
                 # A selected root describes the intended receivers, not blanket
@@ -817,6 +838,8 @@ class VmdImport:
                 assigned = importer.assign(i)
                 if assigned:
                     imported_targets.add(i)
+                    if i in morph_cut_targets:
+                        imported_faces.add(mmd_model.Model.findRoot(i))
                 if assigned and (i in display_targets or i in compatible_armatures):
                     owner = i if i in display_targets else mmd_model.Model.findRoot(i)
                     if owner:

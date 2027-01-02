@@ -1,5 +1,8 @@
 """Transactional VSE sound replacement for camera reuse and VMD imports."""
 import hashlib
+from functools import lru_cache
+import math
+import struct
 import os
 import tempfile
 import wave
@@ -240,9 +243,81 @@ def candidates(operator, paths=None):
 def motion_audio_items(operator, context):
     files = tuple(candidates(operator))
     if files not in _enum_cache:
-        _enum_cache[files] = [('AUTO', '自动匹配', '优先同名；只有一个音频时自动使用', 0)] + [
+        _enum_cache[files] = [('AUTO', '自动匹配', '优先同名或唯一音频；有多个候选时按动作时长匹配', 0)] + [
             (hashlib.sha256(p.encode('utf-8')).hexdigest(), os.path.basename(p), p, i + 1) for i, p in enumerate(files)]
     return _enum_cache[files]
+
+
+@lru_cache(maxsize=64)
+def _duration(path, size, stamp, motion):
+    # The import popup redraws repeatedly. Cache only numbers, never keep an
+    # audio stream, a VMD buffer or a Blender ID alive.
+    if not motion:
+        import aud
+        sound = aud.Sound.file(path)
+        rate = sound.specs[0]
+        return sound.length / rate if rate > 0 and sound.length > 0 else None
+
+    import numpy as np
+    with open(path, 'rb') as stream:
+        header = stream.read(54)
+        if len(header) != 54 or not header.startswith(b'Vocaloid Motion Data 0002'):
+            return None
+        count = struct.unpack_from('<I', header, 50)[0]
+        if not count or 54 + count * 111 > size:
+            return None
+        # Keys are grouped by bone, not sorted across the file. Tick zero is
+        # the audio origin even if the dancer waits before the first pose.
+        end = 0
+        while count:
+            n = min(count, 16384)
+            block = stream.read(n * 111)
+            if len(block) != n * 111:
+                return None
+            ticks = np.ndarray((n,), dtype='<u4', buffer=block, offset=15, strides=(111,))
+            end = max(end, int(ticks.max()))
+            count -= n
+        return end or None
+
+
+def _seconds_or_ticks(filename, motion=False):
+    try:
+        info = os.stat(filename)
+        return _duration(filename, info.st_size, info.st_mtime_ns, motion)
+    except Exception:
+        # An optional, unreadable soundtrack must never break VMD import.
+        return None
+
+
+def audio_label(path, multiple):
+    if not path:
+        return '未找到唯一匹配的音频，可手动选择' if multiple else '同目录未找到音频'
+    name = os.path.basename(path)
+    if multiple:
+        seconds = _seconds_or_ticks(path)
+        if seconds and math.isfinite(seconds):
+            kind = os.path.splitext(name)[1][1:].upper()
+            return f'音频：{kind} · {seconds:.2f} 秒 · {name}'
+    return '音频：' + name
+
+
+def _by_duration(path, files, rate):
+    ticks = _seconds_or_ticks(path, True)
+    if not ticks or rate not in ('30', '60'):
+        return None
+    # Compare real seconds, not the destination fps, margin or bridge tail.
+    seconds = ticks / int(rate)
+    tolerance = min(5.0, max(1.0, seconds * .06))
+    match = None
+    for filename in files:
+        length = _seconds_or_ticks(filename)
+        if not length or not math.isfinite(length):
+            return None
+        if abs(length - seconds) <= tolerance:
+            if match is not None:
+                return None
+            match = filename
+    return match
 
 
 def resolve_motion_audio(operator, paths=None):
@@ -256,5 +331,7 @@ def resolve_motion_audio(operator, paths=None):
     matched = [p for p in files if os.path.splitext(os.path.basename(p))[0].casefold() in stems]
     if len(matched) == 1:return matched[0]
     if len(files) == 1:return files[0]
+    if len(paths) == 1 and len(files) > 1:
+        return _by_duration(paths[0], matched or files, str(getattr(operator, 'bridge_source_rate', '30')))
     # Ambiguous audio is optional; it must never cancel a valid motion import.
     return None

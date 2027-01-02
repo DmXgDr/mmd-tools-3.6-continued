@@ -11,12 +11,12 @@ import numpy as np
 from bpy_extras.io_utils import ImportHelper
 
 from mmd_tools.core.model import Model
+from mmd_tools.core.bake_sources import STATION as TAG, has_station, nla_uses, station_blocker
 from mmd_tools.core.pmx.importer import PMXImporter
 from mmd_tools.core.vmd.bridge_timing import output_sample_rate
 from mmd_tools.auto_scene_setup import is_60_fps
 
 _job = None
-TAG = "mmd932_bake"
 POSE_BACKUP = "mmd932_original_pose"
 
 
@@ -63,7 +63,7 @@ def check_target(root):
         raise ValueError("请选择可在本工程编辑的 MMD 角色")
     from . import bridge_bake
     if bridge_bake.busy_for(root):
-        raise ValueError("请等此角色的 MMDBridge 烘焙和回导结束")
+        raise ValueError("请等待此角色的内置桥烘焙和回导完成")
     arm = Model(root).armature()
     if not arm or arm.library or arm.override_library:
         raise ValueError("角色没有可编辑骨架")
@@ -74,6 +74,9 @@ def check_target(root):
 
 
 def check_layers(root, arm):
+    blocked = station_blocker(root, arm)
+    if blocked:
+        raise ValueError(blocked)
     ad = arm.animation_data
     if not ad:
         return
@@ -114,17 +117,7 @@ def legacy_conflict(arm):
     ad = arm and arm.animation_data
     if not ad:
         return False
-    if ad.action and ad.action.get(TAG):
-        return True
-
-    def contains(strips):
-        return any(
-            (s.action and s.action.get(TAG)) or (s.type == "META" and contains(s.strips))
-            for s in strips
-            if not s.mute
-        )
-
-    return ad.use_nla and any(not t.mute and contains(t.strips) for t in ad.nla_tracks)
+    return has_station(ad.action) or nla_uses(ad, has_station)
 
 
 def legacy_conflict_message(arm):
@@ -517,6 +510,8 @@ class SwitchMMD932Action(bpy.types.Operator):
             if timeline_physics.owns(arm):
                 raise ValueError("请先结束此角色的时间线物理预览")
             data = root.mmd_root
+            if baking_for(root):
+                raise ValueError("请先等 MMD-Station 烘焙完成")
             if not data.physics932_result:
                 raise ValueError("此角色尚无烘焙结果")
             ad = arm.animation_data_create()

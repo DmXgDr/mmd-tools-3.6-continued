@@ -191,7 +191,7 @@ def _actions(owner):
     return result
 
 
-def _remove_channels(owner, predicate):
+def _remove_channels(owner, predicate, *, clear_pose=False):
     """Detach just the requested channels, copying actions to protect other users."""
     animation = owner.animation_data
     if not animation:
@@ -210,6 +210,9 @@ def _remove_channels(owner, predicate):
                 for fc in list(copy.fcurves):
                     if predicate(fc):
                         copy.fcurves.remove(fc)
+                if clear_pose:
+                    from ..bake_sources import clear_source
+                    clear_source(copy)
                 copies[action.as_pointer()] = copy
         return copies[action.as_pointer()]
     animation.action = without(animation.action)
@@ -315,7 +318,7 @@ def _reset_pose(context, armature, *, group=False):
 def _reset_pose_without_autokey(context, armature, *, group=False):
     if armature is None:
         return set()
-    retired = _remove_channels(armature, lambda fc: fc.data_path.startswith('pose.bones['))
+    retired = _remove_channels(armature, lambda fc: fc.data_path.startswith('pose.bones['), clear_pose=True)
     mode = armature.mode
     active = context.view_layer.objects.active
     selected = list(context.selected_objects)

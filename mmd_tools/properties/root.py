@@ -319,7 +319,7 @@ class MMDRoot(bpy.types.PropertyGroup):
         default='AUTO')
     bridge_input_rate: bpy.props.EnumProperty(name='原 VMD 帧率', items=[('30','30 fps','标准 MMD 动作'),('60','60 fps','按 60 fps 采样的 VMD')], default='30')
     bridge_cut_buffer: bpy.props.BoolProperty(
-        name='瞬切缓冲', default=False,
+        name='瞬切缓冲', default=True,
         description='骨骼瞬切时，临时加 30～50 帧让角色慢慢切换姿势，减少头发和衣摆突然甩飞。烘完自动删掉缓冲帧，动作时长不变')
     bridge_tail: bpy.props.IntProperty(name='尾部补帧', default=30, min=0, max=10000,
         description='在 MMD 动作末帧后继续模拟的帧数（30 fps）')

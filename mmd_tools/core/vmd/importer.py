@@ -532,6 +532,7 @@ class VMDImporter:
             repair_bone_cuts=False, repair_morph_cuts=False,
             bone_cut_targets=None, morph_cut_targets=None, morph_blocked=None, source_rate=30, frame_origin=None, nla_at=None,
             cut_source_path=None, cut_source_rate=30, match_only=False, sections=None, fingerprint=False):
+        self.bridge_targets = set()
         self.__vmdFile = vmd.File()
         self.__vmdFile.load(filepath=filepath, first_channel_keys_only=match_only, compact_bone_keys=True,
                             sections=sections, fingerprint=fingerprint,
@@ -931,6 +932,8 @@ class VMDImporter:
             # Work on a private copy: object-level keys, modifiers, custom
             # properties and groups survive without retiming or resampling.
             action = previous.copy()
+            from ..bake_sources import clear_source
+            clear_source(action)
             action.use_fake_user = False
             action.name = action_name
             for curve in list(action.fcurves):
@@ -1116,6 +1119,9 @@ class VMDImporter:
                 key.interpolation = 'CONSTANT'
             curve.update()
 
+        if armObj in self.bridge_targets:
+            from ..bake_sources import BRIDGE
+            action[BRIDGE] = True
         self.__assign_action(armObj, action, curve_cut_frames=curve_cut_frames,
                              curve_sample_holds=curve_sample_holds, scaled_curves=scaled_curves, preserved=preserved)
         if switches or (has_transforms and not self.__use_NLA):

@@ -10,10 +10,10 @@ import numpy as np
 from bpy.app.handlers import persistent
 
 from mmd_tools.core.model import Model
+from mmd_tools.core.bake_sources import PREVIEW as TAG
 from . import physics932
 
 STRIDE = 16
-TAG = "mmd932_timeline_preview"
 SOURCE = "mmd932_preview_source"
 POSE = "mmd932_preview_pose"
 _session = None

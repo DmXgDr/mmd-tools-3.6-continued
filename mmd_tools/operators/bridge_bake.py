@@ -454,6 +454,8 @@ def _sidebar_input(root, motion, before=None, watched=None, *, payload=None, pre
     # An explicitly chosen replacement takes precedence over the current action and its cache.
     if motion and not same:
         return _file_input(motion, replacement=True)
+    if not preview:
+        _check_local_physics(root)
     if before is None:
         before = signature(root, watched)
     cache = root.get('_bridge_cached_input', '') if same else ''
@@ -650,13 +652,74 @@ def _clear_previews(*_):
 
 
 def busy_for(root):
-    return bool(_job and _job['root'] == root and not _job.get('result_handled'))
+    return bool((_job and _job['root'] == root and not _job.get('result_handled'))
+                or (_pending_model and _pending_model['root'] == root))
 
 
-def _check_local_physics(root):
+def before_face_import(participants):
+    job = _job
+    if not job or job.get('cancelled') or job.get('result_handled'):
+        return None
+    try:
+        root = job['root']
+        if any(Model.findRoot(obj) == root for obj in participants) and signature(root) == job['before']:
+            return job
+    except ReferenceError:
+        pass  # A deleted character must not prevent other imports.
+    return None
+
+
+def after_face_import(job):
+    if _job is not job:
+        return
+    # Called after commit, never on a cancelled/failed import. The normal
+    # signature guard still protects subsequent edits, including keyed IK.
+    job['before'] = signature(job['root'])
+    job['options']['bridge_keep_morphs'] = True
+
+
+def pending_fps(scene):
+    job = _job
+    if (job and not job.get('result_handled') and not job.get('cancelled')
+            and job['scene'] == scene and job['options'].get('update_scene_settings')
+            and job['scene_fps'] == (scene.render.fps, scene.render.fps_base)):
+        return 60 if job['options']['convert_to_60fps'] else 30
+    return None
+
+
+def accept_import_fps(scene, previous):
+    # A second VMD may have completed the requested clock change already.
+    # Do not waive the guard for manual clock changes, even to the same fps.
+    job = _job
+    if (job and not job.get('result_handled') and job['scene'] == scene
+            and job['scene_fps'] == previous and job['options'].get('update_scene_settings')):
+        target = 60 if job['options']['convert_to_60fps'] else 30
+        if (scene.render.fps, scene.render.fps_base) == (target, 1.0):
+            job['scene_fps'] = (target, 1.0)
+
+
+def _sound_state(scene):
+    from ..audio_transfer import sounds
+    return tuple((strip.as_pointer(), strip.name, strip.sound and strip.sound.as_pointer(),
+                  strip.frame_final_start, strip.frame_final_end, strip.channel, strip.mute)
+                 for _, strip, _ in sounds(scene))
+
+
+def _check_local_physics(root, *, replace=False):
     from . import physics932
-    if physics932.baking_for(root) or timeline_physics.owns(Model(root).armature()):
-        raise ValueError('请先结束该角色的本地物理预览，或等待本地烘焙完成')
+    from ..core.bake_sources import bridge_blocker
+    arm = Model(root).armature()
+    if physics932.baking_for(root) or timeline_physics.owns(arm):
+        raise ValueError('请先结束该角色的 MMD-Station 预览或等待烘焙完成')
+    reason = bridge_blocker(arm, replace=replace)
+    if reason:
+        raise ValueError(reason)
+
+
+def _replaces_pose(options):
+    # Plain file imports reset the old pose in the import transaction. A pose
+    # reference or NLA layering must never be sourced from a Station bake.
+    return not (options.get('use_pose_mode') or options.get('use_NLA'))
 
 
 def _rig_key(root):
@@ -778,10 +841,11 @@ def _start_job(context, root, path, options, from_sidebar=False, targets=None, e
     if not supported():
         raise ValueError('MMDBridge 需要 64 位 Windows')
     if _job:
-        raise ValueError('已有烘焙任务正在运行')
+        raise ValueError('内置桥正在烘焙，取消勾选后可直接导入动作')
     if not root or not Model(root).armature():
         raise ValueError('请选择含骨架的 MMD 角色')
-    _check_local_physics(root)
+    # The sidebar also checks the actual source before exporting the pose.
+    _check_local_physics(root, replace=_replaces_pose(options))
     rig = Model(root)
     targets = targets or [root]
     if from_sidebar:dismiss_import_preview()
@@ -912,6 +976,7 @@ def _start_job(context, root, path, options, from_sidebar=False, targets=None, e
     _job = dict(started_at=time.monotonic(),diagnostic_options=diag.options(request),rig_key=_rig_key(root),process=process, folder=folder, root=root, scene=context.scene,
                 view_layer=context.view_layer, before=before, options=options, motion=str(motion),
                 scene_fps=(context.scene.render.fps, context.scene.render.fps_base),
+                sounds=_sound_state(context.scene) if options.get('import_motion_audio') else None,
                 recipe=dict(cache=retained, include_morphs=root in targets, source_digest=source_digest, generated_source=not path, tail=root.mmd_root.bridge_tail, credit=root.mmd_root.bridge_tail-tail,
                             targets=[obj.name for obj in targets]),
                 targets=targets, source_kind=source_kind, source=source)
@@ -971,7 +1036,7 @@ def redraw():
 
 
 def apply_result(context, root, path, source, options, targets=None):
-    _check_local_physics(root)
+    _check_local_physics(root, replace=_replaces_pose(options))
     if root.mmd_root.is_built:
         raise ValueError('请先关闭该角色的实时物理或清除已构建的物理，再载入烘焙动作')
     if context.mode != 'OBJECT':
@@ -987,6 +1052,7 @@ def apply_result(context, root, path, source, options, targets=None):
         if key not in options and key not in {'dictionary', 'motion_audio_choice'}:
             options[key] = defaults[key].default
     options.setdefault('bridge_name_map','')
+    options.setdefault('bridge_keep_morphs', False)
     if options['bone_mapper'] == 'RENAMED_BONES':
         options.setdefault('dictionary', 'DISABLED')
     if options['use_pose_mode']:
@@ -1025,7 +1091,11 @@ def apply_result(context, root, path, source, options, targets=None):
     if 'FINISHED' not in result:
         raise ValueError('烘焙 VMD 已保存，动作导入未完成')
     recipe = json.loads(root.get('_bridge_last_recipe','{}'))
-    root['_bridge_cached_input'] = recipe.get('cache','')
+    # A later facial performance is not in this VMD or its cached source.
+    # A future sidebar bake must export the combined Blender action.
+    if options['bridge_keep_morphs']:
+        root['_bridge_composite'] = True
+    root['_bridge_cached_input'] = '' if options['bridge_keep_morphs'] else recipe.get('cache','')
     root['_bridge_cached_morphs'] = recipe.get('include_morphs', True)
     root['_bridge_source_digest'] = recipe.get('source_digest', '')
     root['_bridge_until'] = recipe.get('tail',0)
@@ -1089,6 +1159,15 @@ def tick():
         _message = '正在导入动作到 Blender…'
         if _redraw_progress():
             return .02
+    if published and not (job.get('cancelled') or job.get('result_handled') or job.get('forced_error')):
+        from .. import drag_drop
+        # Do not move the selection or push an undo step inside a drop dialog.
+        if drag_drop._busy or any(
+                area.type == 'FILE_BROWSER' and
+                getattr(getattr(area.spaces.active, 'active_operator', None), 'bl_idname', '').startswith('MMD_TOOLS_OT_import_vmd')
+                for window in bpy.context.window_manager.windows for area in window.screen.areas):
+            _message = '烘焙完成，等当前导入窗口关闭后载入'
+            return .15
     step='处理桥烘焙结果'
     try:
         if job.get('cancelled'):
@@ -1104,6 +1183,9 @@ def tick():
             root['_bridge_last_file'] = path
             root['_bridge_last_source'] = job['motion']
             job['options']['bridge_cut_source'] = state.get('cut_source', '')
+            keep_audio = job.get('sounds') is not None and _sound_state(job['scene']) != job['sounds']
+            if keep_audio:
+                job['options']['import_motion_audio'] = False
             root['_bridge_last_options'] = json.dumps(job['options'])
             root['_bridge_pending_load'] = True
             recipe = dict(job['recipe'], end=state.get('end', -1), cut_buffers=state.get('cut_buffers', []))
@@ -1133,6 +1215,10 @@ def tick():
                 apply_result(bpy.context, root, path, job['motion'], job['options'], job['targets'])
                 diag.clear('bridge')
                 _message = ('已复用上次烘焙，已载入 ' if state.get('reused') else '烘焙完成，已载入 ') + Path(path).name
+                if job['options'].get('bridge_keep_morphs'):
+                    _message += '，已保留新表情'
+                if keep_audio:
+                    _message += '，已保留场景音频'
                 if recipe['cut_buffers']:
                     _message += '（已缓冲 %d 处瞬切）' % len(recipe['cut_buffers'])
         elif not job.get('result_handled'):
@@ -1335,7 +1421,14 @@ def draw(layout, context):
     wm = context.window_manager
     expanded = wm.mmd_tools_bridge_show_settings
     box.label(text='角色物理烘焙', icon='PHYSICS')
-    source = _preview_input(root, context)
+    # A temporary Station session is not an animation edit; do not cache
+    # its disabled state in the curve/file preview after the session stops.
+    try:
+        replacement = props.bridge_motion and not _same_source(props.bridge_motion, root.get('_bridge_source_path'))
+        _check_local_physics(root, replace=bool(replacement))
+        source = _preview_input(root, context)
+    except ValueError as error:
+        source = _BakeInput('unavailable', str(error))
     icon = {'checking': 'TIME', 'unavailable': 'INFO'}.get(source.kind, 'ACTION')
     box.label(text=source.title, icon=icon)
     if source.detail:
